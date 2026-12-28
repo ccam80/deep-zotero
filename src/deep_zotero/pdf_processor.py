@@ -239,6 +239,35 @@ def _extract_figures_for_page(
 
 
 
+def _restore_blank_pages(pdf_path: Path, page_chunks: list[dict], kwargs: dict) -> None:
+    """Re-extract, in place, the blank pages that have header or footer boxes.
+
+    Parameters
+    ----------
+    pdf_path : Path
+        PDF to extract.
+    page_chunks : list of dict
+        One pymupdf4llm chunk per page, in page order.
+    kwargs : dict
+        Arguments used to extract ``page_chunks``.
+    """
+    blank = [
+        i for i, chunk in enumerate(page_chunks)
+        if not chunk.get("text", "").strip()
+        and any(b.get("class") in ("page-header", "page-footer")
+                for b in chunk.get("page_boxes", []))
+    ]
+    if not blank:
+        return
+
+    # We keep headers and footers here because they are the only text on these pages.
+    restored = pymupdf4llm.to_markdown(
+        str(pdf_path), **{**kwargs, "pages": blank, "header": True, "footer": True}
+    )
+    for i, chunk in zip(blank, restored, strict=True):
+        page_chunks[i] = chunk
+
+
 def extract_document(
     pdf_path: Path | str,
     *,
@@ -259,6 +288,7 @@ def extract_document(
     )
 
     page_chunks: list[dict] = pymupdf4llm.to_markdown(str(pdf_path), **kwargs)
+    _restore_blank_pages(pdf_path, page_chunks, kwargs)
 
     # Build pages and full markdown
     pages: list[PageExtraction] = []
