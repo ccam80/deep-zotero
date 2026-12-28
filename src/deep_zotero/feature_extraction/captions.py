@@ -124,6 +124,11 @@ def _block_has_label_font_change(block: dict, label_pattern: re.Pattern | None =
     return spans[0].get("font") != spans[1].get("font")
 
 
+def _label_is_lowercase(text: str) -> bool:
+    """Return True if the text starts with a lowercase letter, ignoring bold markers."""
+    return text.lstrip("*")[:1].islower()
+
+
 def _block_label_on_own_line(block: dict, label_pattern: re.Pattern) -> bool:
     """Check if the block's first line is just a caption label (e.g. 'Table 1').
 
@@ -211,11 +216,14 @@ def _scan_lines_for_caption(
             continue
 
         check_line = _SUPP_PREFIX_RE.sub("", line_text)
-        if prefix_re.match(check_line):
+        has_prefix = prefix_re.match(check_line)
+        # We ask for a font signal after a lowercase label because authors also write "table 4." in sentences.
+        needs_font_signal = has_prefix and _label_is_lowercase(check_line)
+        if has_prefix and not needs_font_signal:
             return _text_from_line_onward(block, line_idx)
         if label_only_re and label_only_re.match(check_line):
             return _text_from_line_onward(block, line_idx)
-        if relaxed_re and relaxed_re.match(check_line):
+        if needs_font_signal or (relaxed_re and relaxed_re.match(check_line)):
             sub_block = {"lines": lines[line_idx:]}
             if _block_has_label_font_change(sub_block) or _block_is_bold(sub_block):
                 return _text_from_line_onward(block, line_idx)
@@ -280,11 +288,14 @@ def find_all_captions(
             matched = False
             caption_text = block_text
 
-            if prefix_re.match(check_text):
+            has_prefix = prefix_re.match(check_text)
+            needs_font_signal = has_prefix and _label_is_lowercase(check_text)
+
+            if has_prefix and not needs_font_signal:
                 matched = True
             elif label_only_re and label_only_re.match(check_text):
                 matched = True
-            elif relaxed_re and relaxed_re.match(check_text):
+            elif needs_font_signal or (relaxed_re and relaxed_re.match(check_text)):
                 if (
                     _block_has_label_font_change(block)
                     or (label_only_re and _block_label_on_own_line(block, label_only_re))
