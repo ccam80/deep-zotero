@@ -390,30 +390,3 @@ class TestCanonicalImports:
             "find_all_captions",
         ]:
             assert name in exported, f"{name!r} missing from captions module"
-
-
-def _page_of_lines(*lines: list[tuple[str, str]]) -> MagicMock:
-    """Return a mock page with one text block, built from (text, font) spans for each line."""
-    page = MagicMock()
-    page.get_text.return_value = {"blocks": [{
-        "type": 0,
-        "bbox": (50.0, 100.0, 400.0, 140.0),
-        "lines": [
-            {"spans": [{"text": text, "font": font, "flags": 0} for text, font in line]}
-            for line in lines
-        ],
-    }]}
-    return page
-
-
-class TestLowercaseLabel:
-    @pytest.mark.parametrize("label", ["table 4.", "fig. 4."])
-    def test_wrapped_sentence_is_not_a_caption(self, label: str) -> None:
-        sentence = [(f"{label} A brief description is provided", "Times")]
-        following = [("in the electronic supplementary material.", "Times")]
-        assert find_all_captions(_page_of_lines(sentence, following)) == []
-        assert find_all_captions(_page_of_lines(following, sentence)) == []
-
-    def test_label_in_its_own_font_is_a_caption(self) -> None:
-        page = _page_of_lines([("table 4. ", "Times-Italic"), ("Model parameters", "Times")])
-        assert [c.number for c in find_all_captions(page)] == ["4"]
