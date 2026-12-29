@@ -106,6 +106,16 @@ class TestIndexAll:
 
         assert _names(parent) == ["snapshot", "delete", "index"]
 
+    def test_force_reindex_retries_selected_empty_doc_and_keeps_other_records(self, indexer: Indexer, pdf: Path):
+        indexer._save_empty_docs({"DOC1": Indexer._pdf_hash(pdf), "OTHER": "other-hash"})
+        indexer._index_extraction = MagicMock(return_value=(5, 0, "", {}, "A"))
+
+        with patch("deep_zotero.indexer.extract_document", return_value=MagicMock(pending_vision=None)):
+            result = indexer.index_all(force_reindex=True, item_key="DOC1")
+
+        assert result["indexed"] == 1
+        assert indexer._load_empty_docs() == {"OTHER": "other-hash"}
+
     def test_unchanged_doc_is_untouched(self, indexer: Indexer, pdf: Path):
         indexer.store.get_document_meta.return_value = {"pdf_hash": Indexer._pdf_hash(pdf)}
 

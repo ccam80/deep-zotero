@@ -170,15 +170,16 @@ class Indexer:
 
         # Docs to replace; deleted only once their new extraction is ready to store.
         pending_delete: set[str] = set()
+        empty_docs = self._load_empty_docs()
         if force_reindex:
             existing = self.store.get_indexed_doc_ids()
             item_keys = {i.item_key for i in items}
             pending_delete = existing & item_keys
             indexed_ids = set()
-            empty_docs: dict[str, str] = {}
+            # Forget only the selected items, because we save this record over the whole file.
+            empty_docs = {k: h for k, h in empty_docs.items() if k not in item_keys}
         else:
             indexed_ids = self.store.get_indexed_doc_ids()
-            empty_docs = self._load_empty_docs()
 
         # Check for config mismatch
         current_hash = _config_hash(self.config)
