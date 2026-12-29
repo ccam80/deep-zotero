@@ -10,7 +10,7 @@ Semantic search over a Zotero library. PDFs are extracted (text, tables, figures
 
 ## Requirements
 
-- Python 3.10+
+- Python 3.11+
 - A [Gemini API key](https://aistudio.google.com/app/apikey) for embeddings (unless using `embedding_provider: "local"`)
 - An [Anthropic API key](https://console.anthropic.com/) for vision-based table extraction (optional but recommended)
 - **Zotero 8** with PDFs in `storage/`. Citation keys are read from Zotero's native `citationKey` field, which earlier versions do not have — on Zotero 7 every citation key comes back empty.

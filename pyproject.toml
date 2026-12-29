@@ -7,7 +7,7 @@ name = "deep-zotero"
 version = "0.2.4"
 description = "Deep semantic search for Zotero libraries"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Chris Cameron" }]
@@ -24,9 +24,9 @@ dependencies = [
     # We stay below 1.0 because chromadb needs Tokenizer.enable_truncation for local embeddings.
     "tokenizers<1",
     "google-genai>=1.0.0",
-    "pymupdf>=1.25.0",
-    "pymupdf-layout",
-    "pymupdf4llm>=0.0.17",
+    "pymupdf>=2.3",
+    "pymupdf-layout>=2.3",
+    "pymupdf4llm>=2.3",
     "fastmcp>=2.9.0",
     "tqdm>=4.0.0",
     "pydantic>=2.0.0",
