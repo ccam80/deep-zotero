@@ -751,6 +751,40 @@ def _finalize_document_no_tables(ext: DocumentExtraction) -> None:
     ext.pending_vision = None
 
 
+def _drop_repeated_tables(
+    tables: list[ExtractedTable], from_fullpage: list[bool],
+) -> list[ExtractedTable]:
+    """Remove each full-page table that repeats another table on its page.
+
+    Compare the page, caption, headers and rows to recognise a repeat.
+
+    Parameters
+    ----------
+    tables : list of ExtractedTable
+        Tables extracted from one document.
+    from_fullpage : list of bool
+        True for each table extracted from a full-page retry.
+
+    Returns
+    -------
+    list of ExtractedTable
+        Remaining tables, in their original order.
+    """
+    def key(t: ExtractedTable) -> tuple:
+        return t.page_num, t.caption, tuple(t.headers), tuple(map(tuple, t.rows))
+
+    # We collect the cropped tables first because we may reach a repeat before its original.
+    seen = {key(t) for t, fullpage in zip(tables, from_fullpage, strict=True) if not fullpage}
+    kept = []
+    for t, fullpage in zip(tables, from_fullpage, strict=True):
+        if fullpage:
+            if key(t) in seen:
+                continue
+            seen.add(key(t))
+        kept.append(t)
+    return kept
+
+
 def _build_tables_from_responses(
     responses: list,
     crop_infos: list[_CropInfo],
@@ -767,7 +801,7 @@ def _build_tables_from_responses(
     """
     tables: list[ExtractedTable] = []
     vision_details: list[dict] = []
-    table_idx_per_page: dict[int, int] = {}
+    from_fullpage: list[bool] = []
     _fullpage = fullpage_responses or {}
 
     for i, (orig_resp, crop_info) in enumerate(zip(responses, crop_infos)):
@@ -820,13 +854,10 @@ def _build_tables_from_responses(
         cleaned_headers, cleaned_rows = clean_cells(resp.headers, resp.rows)
         caption_text = resp.caption if resp.caption else crop_info.caption_text
 
-        pnum = crop_info.page_num
-        page_table_idx = table_idx_per_page.get(pnum, 0)
-        table_idx_per_page[pnum] = page_table_idx + 1
-
+        from_fullpage.append(resp is _fullpage.get(i))
         tables.append(ExtractedTable(
-            page_num=pnum,
-            table_index=page_table_idx,
+            page_num=crop_info.page_num,
+            table_index=0,
             bbox=tuple(crop_info.crop_bbox),
             headers=cleaned_headers,
             rows=cleaned_rows,
@@ -835,6 +866,12 @@ def _build_tables_from_responses(
             footnotes=resp.footnotes,
             extraction_strategy="vision",
         ))
+
+    tables = _drop_repeated_tables(tables, from_fullpage)
+    table_idx_per_page: dict[int, int] = defaultdict(int)
+    for t in tables:
+        t.table_index = table_idx_per_page[t.page_num]
+        table_idx_per_page[t.page_num] += 1
 
     return tables, vision_details
 
