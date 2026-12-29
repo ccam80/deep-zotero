@@ -75,3 +75,90 @@ def test_ocr_pages_counted_in_stats(tmp_path):
         f"Page 2 text: {ex.pages[1].markdown[:200]!r}. "
         f"Stats: {ex.stats}"
     )
+
+
+def _create_stamped_scan(output_path: Path, hidden_text: str) -> Path:
+    """Create a one-page scan with hidden text and a visible margin stamp."""
+    scan = pymupdf.open()
+    scan_page = scan.new_page(width=486, height=720)
+    scan_page.insert_textbox(
+        pymupdf.Rect(70, 80, 416, 640),
+        "The quick brown fox jumps over the lazy dog. " * 12,
+        fontsize=12,
+    )
+    pix = scan_page.get_pixmap(dpi=200)
+
+    doc = pymupdf.open()
+    page = doc.new_page(width=486, height=720)
+    page.insert_image(page.rect, pixmap=pix)
+    page.insert_textbox(
+        pymupdf.Rect(70, 80, 416, 640), hidden_text, fontsize=12, render_mode=3
+    )
+    page.insert_text(
+        (8, 630),
+        "Downloaded by a reader. Redistribution subject to license or copyright",
+        fontsize=10,
+        rotate=90,
+    )
+    doc.save(str(output_path))
+    return output_path
+
+
+def test_stamped_scan_uses_its_text_layer(tmp_path):
+    """Check that extraction returns the hidden text of a stamped scan."""
+    # Use hidden words that differ from the scanned words to tell the two sources apart.
+    hidden = "Numerical methods solve ordinary differential equations accurately. " * 8
+    ex = extract_document(_create_stamped_scan(tmp_path / "stamped.pdf", hidden))
+
+    text = ex.pages[0].markdown.lower()
+    assert "differential" in text
+    assert "quick brown fox" not in text
+
+
+def test_stamped_scan_without_text_layer_is_ocred(tmp_path):
+    """Check that extraction runs OCR on a scan with little hidden text."""
+    ex = extract_document(_create_stamped_scan(tmp_path / "sparse.pdf", "p. 7"))
+
+    assert "quick brown fox" in ex.pages[0].markdown.lower()
+
+
+def test_stamped_scan_is_extracted_among_digital_pages(tmp_path):
+    """Check that extraction returns the hidden text of one scan in a digital document."""
+    hidden = "Numerical methods solve ordinary differential equations accurately. " * 8
+    scan_path = _create_stamped_scan(tmp_path / "stamped.pdf", hidden)
+
+    doc = pymupdf.open()
+    for _ in range(3):
+        page = doc.new_page(width=486, height=720)
+        page.insert_textbox(
+            pymupdf.Rect(70, 80, 416, 640),
+            "This digital page describes heart rate variability. " * 8,
+            fontsize=12,
+        )
+    with pymupdf.open(str(scan_path)) as scan:
+        doc.insert_pdf(scan)
+    doc.save(str(tmp_path / "mixed.pdf"))
+
+    pages = extract_document(tmp_path / "mixed.pdf").pages
+    assert all("heart rate variability" in p.markdown for p in pages[:3])
+    assert "differential" in pages[3].markdown
+
+
+def test_ocr_runs_on_stamped_scans_that_pymupdf4llm_skips(tmp_path, monkeypatch):
+    """Check that extraction runs OCR on image pages with only a repeated stamp."""
+    monkeypatch.setattr(
+        "pymupdf4llm.helpers.document_layout.make_ocr_decision",
+        lambda page, use_ocr: (False, 0, False),
+    )
+    doc = pymupdf.open()
+    with pymupdf.open(str(_create_stamped_scan(tmp_path / "scan.pdf", ""))) as scan:
+        doc.insert_pdf(scan)
+        doc.insert_pdf(scan)
+        doc.insert_pdf(scan)
+    doc[2].insert_text((70, 700), "Figure 1. A caption found only on this page.")
+    doc.save(str(tmp_path / "skipped.pdf"))
+
+    pages = extract_document(tmp_path / "skipped.pdf").pages
+    assert "quick brown fox" in pages[0].markdown.lower()
+    assert "quick brown fox" in pages[1].markdown.lower()
+    assert "quick brown fox" not in pages[2].markdown.lower()

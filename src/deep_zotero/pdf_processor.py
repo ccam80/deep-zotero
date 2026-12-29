@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 import pymupdf.layout  # noqa: F401 — activates layout engine, MUST be before pymupdf4llm
 import pymupdf4llm
 import pymupdf
+from pymupdf4llm.helpers.document_layout import select_ocr_function
 
 from .models import (
     PageExtraction,
@@ -32,9 +33,21 @@ from .feature_extraction.captions import find_all_captions
 from .orphan_recovery import run_recovery
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from .feature_extraction.vision_api import VisionAPI, TableVisionSpec
 
 logger = logging.getLogger(__name__)
+
+# We skip OCR on pages with at least this many legible hidden characters.
+_MIN_TEXT_LAYER_CHARS = 100
+
+# We treat the visible text as a stamp below this share of the page's total text area.
+_MAX_STAMP_TEXT_SHARE = 0.15
+
+# We treat a page as an image from this share of image coverage upwards.
+_MIN_OCR_IMAGE_SHARE = 0.5
+_OCR_DPI = 150
 
 # Pattern for filtering page identifiers from section-header boxes (e.g. "R1356")
 _PAGE_ID_RE = re.compile(r"^R?\d+$")
@@ -239,6 +252,178 @@ def _extract_figures_for_page(
 
 
 
+def _is_hidden(span: dict) -> bool:
+    """Return True if a text span is invisible to a reader.
+
+    Parameters
+    ----------
+    span : dict
+        Span from ``pymupdf.Page.get_texttrace``.
+
+    Returns
+    -------
+    bool
+        True if you cannot see the span on the page.
+    """
+    # Check for type 3 because PDF writers use that render mode for invisible text.
+    return span["type"] == 3 or span["opacity"] == 0
+
+
+def _text_areas(page: "pymupdf.Page") -> tuple[float, float]:
+    """Return the areas of the visible and the invisible text on a page.
+
+    Parameters
+    ----------
+    page : pymupdf.Page
+        Page to measure.
+
+    Returns
+    -------
+    visible, hidden : float
+        Summed areas of the text spans, in square points.
+    """
+    visible = hidden = 0.0
+    for span in page.get_texttrace():
+        area = abs(pymupdf.Rect(span["bbox"]) & page.rect)
+        if _is_hidden(span):
+            hidden += area
+        else:
+            visible += area
+    return visible, hidden
+
+
+def _is_text_hidden(page: "pymupdf.Page") -> bool:
+    """Return True if nearly all the text on a page is invisible.
+
+    Parameters
+    ----------
+    page : pymupdf.Page
+        Page to inspect.
+
+    Returns
+    -------
+    bool
+        True if you can see only a stamp's worth of the page's text.
+    """
+    visible, hidden = _text_areas(page)
+    return hidden > 0 and visible < _MAX_STAMP_TEXT_SHARE * (hidden + visible)
+
+
+def _has_text_layer(page: "pymupdf.Page") -> bool:
+    """Return True if you can use a page's hidden text instead of OCR.
+
+    Parameters
+    ----------
+    page : pymupdf.Page
+        Page to inspect.
+
+    Returns
+    -------
+    bool
+        True if the page has at least ``_MIN_TEXT_LAYER_CHARS`` legible hidden characters.
+    """
+    legible = sum(
+        1
+        for span in page.get_texttrace()
+        if _is_hidden(span)
+        for char in span["chars"]
+        if char[0] != 0xFFFD and not chr(char[0]).isspace()
+    )
+    return legible >= _MIN_TEXT_LAYER_CHARS
+
+
+def _find_unread_pages(doc: "pymupdf.Document") -> list[int]:
+    """Return the image pages on which you can read only stamps repeated across pages.
+
+    Parameters
+    ----------
+    doc : pymupdf.Document
+        Document to search.
+
+    Returns
+    -------
+    list of int
+        Zero-based numbers of the pages that you need OCR to read.
+    """
+    unread = []
+    for page in doc:
+        images = pymupdf.Rect()
+        for image in page.get_image_info():
+            images |= pymupdf.Rect(image["bbox"]) & page.rect
+        covered = not images.is_empty and (
+            abs(images) >= _MIN_OCR_IMAGE_SHARE * abs(page.rect)
+        )
+        if covered and not _has_text_layer(page):
+            unread.append(page.number)
+    if not unread:
+        return []
+
+    visible = [
+        {
+            "".join(chr(char[0]) for char in span["chars"]).strip()
+            for span in page.get_texttrace()
+            if not _is_hidden(span)
+        }
+        for page in doc
+    ]
+    # Drop text without letters so that we ignore page numbers when we look for repeats.
+    visible = [{t for t in texts if re.search(r"[^\W\d_]", t)} for texts in visible]
+    n_pages = Counter(text for texts in visible for text in texts)
+    return [i for i in unread if all(n_pages[text] > 1 for text in visible[i])]
+
+
+def _ocr_unless_text_layer() -> "Callable | None":
+    """Return an OCR callback that skips pages with a text layer.
+
+    Returns
+    -------
+    callable or None
+        Callback for the ``ocr_function`` argument of ``pymupdf4llm.to_markdown``,
+        or None if no OCR engine is installed.
+    """
+    run_ocr = select_ocr_function()
+    if run_ocr is None:
+        return None
+
+    def ocr_page(page, **kwargs):
+        if not _has_text_layer(page):
+            run_ocr(page, **kwargs)
+
+    return ocr_page
+
+
+def _restore_hidden_pages(
+    doc: "pymupdf.Document", page_chunks: list[dict], kwargs: dict
+) -> None:
+    """Re-extract, in place, the pages on which nearly all the text is invisible.
+
+    Parameters
+    ----------
+    doc : pymupdf.Document
+        Document used to extract ``page_chunks``.
+    page_chunks : list of dict
+        One pymupdf4llm chunk per page, in page order.
+    kwargs : dict
+        Arguments used to extract ``page_chunks``.
+    """
+    run_ocr = kwargs["ocr_function"]
+    if run_ocr is not None:
+        # Run OCR here because pymupdf4llm does not run it on every page that needs it.
+        for i in _find_unread_pages(doc):
+            run_ocr(doc[i], dpi=_OCR_DPI, language=kwargs["ocr_language"])
+
+    hidden = [i for i, page in enumerate(doc) if _is_text_hidden(page)]
+    if not hidden:
+        return
+
+    # Skip OCR because we have already added its text to the document.
+    restored = pymupdf4llm.to_markdown(
+        doc, **{**kwargs, "pages": hidden, "use_ocr": False, "invisible_text": "KEEP"}
+    )
+    for i, chunk in zip(hidden, restored, strict=True):
+        page_chunks[i] = chunk
+
+
 def _restore_blank_pages(pdf_path: Path, page_chunks: list[dict], kwargs: dict) -> None:
     """Re-extract, in place, the blank pages that have header or footer boxes.
 
@@ -285,9 +470,13 @@ def extract_document(
         header=False,
         footer=False,
         show_progress=False,
+        ocr_function=_ocr_unless_text_layer(),
+        ocr_language=ocr_language,
     )
 
-    page_chunks: list[dict] = pymupdf4llm.to_markdown(str(pdf_path), **kwargs)
+    with pymupdf.open(str(pdf_path)) as source:
+        page_chunks: list[dict] = pymupdf4llm.to_markdown(source, **kwargs)
+        _restore_hidden_pages(source, page_chunks, kwargs)
     _restore_blank_pages(pdf_path, page_chunks, kwargs)
 
     # Build pages and full markdown
