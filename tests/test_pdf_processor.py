@@ -573,3 +573,34 @@ class TestExtractDocument:
         assert len(extraction.tables) == 1
         assert extraction.tables[0].headers == ["effect"]
         assert extraction.tables[0].rows[0][0] == "0.047"
+
+
+class TestRepeatedTables:
+    """Test that the builder removes full-page repeats of a cropped table."""
+
+    @staticmethod
+    def _build(retry_caption: str, retry_index: int):
+        from deep_zotero.pdf_processor import _build_tables_from_responses, _CropInfo
+
+        table = dict(headers=["a", "b"], rows=[["x", "y"]])
+        responses = [_make_agent_response(caption="Table 1. Model", **table)]
+        responses.insert(retry_index, _make_agent_response(headers=[], rows=[], caption=""))
+        crops = [
+            _CropInfo(page_num=8, caption_text="table 4. A sentence", crop_bbox=(0, i, 10, i + 1))
+            for i in range(2)
+        ]
+        retry = _make_agent_response(caption=retry_caption, **table)
+        tables, details = _build_tables_from_responses(
+            responses, crops, {}, fullpage_responses={retry_index: retry})
+        assert len(details) == 2
+        return tables, crops
+
+    @pytest.mark.parametrize("retry_index", [0, 1])
+    def test_copy_is_dropped_and_the_cropped_table_kept(self, retry_index):
+        tables, crops = self._build("Table 1. Model", retry_index)
+        assert [t.bbox for t in tables] == [crops[1 - retry_index].crop_bbox]
+        assert tables[0].table_index == 0
+
+    def test_table_with_another_caption_is_kept(self):
+        tables, _ = self._build("Table 2. Model", 1)
+        assert [t.table_index for t in tables] == [0, 1]
