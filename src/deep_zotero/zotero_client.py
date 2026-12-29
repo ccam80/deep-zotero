@@ -1,7 +1,9 @@
-"""Zotero SQLite database client."""
+"""Read items and their PDFs from the user's Zotero library."""
+import re
 import sqlite3
 from pathlib import Path
 from .models import ZoteroItem
+from .zotero_api import DEFAULT_API_URL, ZoteroLocalApi
 
 # itemTypeID values come from Zotero's globalSchema and change between
 # versions, so item types are matched by name.
@@ -13,7 +15,17 @@ NON_BIBLIOGRAPHIC_TYPE_IDS = """
 
 class ZoteroClient:
     """
-    Read-only access to Zotero's SQLite database.
+    Read-only access to a Zotero library, whether or not Zotero is open.
+
+    Zotero locks its database while it is open, so the client reads the
+    database file when Zotero is closed and Zotero's local API when it is open.
+
+    Parameters
+    ----------
+    data_dir : Path
+        Zotero data directory, containing ``zotero.sqlite`` and ``storage/``.
+    api_url : str
+        Address of Zotero's local API.
 
     Key schema notes:
     - EAV pattern: itemData + itemDataValues + fields tables
@@ -101,12 +113,14 @@ class ZoteroClient:
                 COALESCE(ia.parentItemID, ia.itemID) AS parentItemID,
                 ia.itemID AS attachmentID,
                 items."key" AS attachmentKey,
+                items.dateAdded,
                 ia.linkMode,
                 ia.path
             FROM itemAttachments ia
             JOIN items ON ia.itemID = items.itemID
             WHERE ia.contentType = 'application/pdf'
               AND ia.linkMode IN (0, 1, 2)
+              AND ia.itemID NOT IN (SELECT itemID FROM deletedItems)
         )
     SELECT
         base_items.itemKey,
@@ -131,14 +145,15 @@ class ZoteroClient:
     LEFT JOIN item_tags ON base_items.itemID = item_tags.itemID
     LEFT JOIN item_collections ON base_items.itemID = item_collections.itemID
     JOIN pdfs ON base_items.itemID = pdfs.parentItemID
-    ORDER BY base_items.itemID, pdfs.attachmentID;
+    ORDER BY base_items.itemID, pdfs.dateAdded, pdfs.attachmentKey;
     """
 
-    def __init__(self, data_dir: Path):
+    def __init__(self, data_dir: Path, api_url: str = DEFAULT_API_URL):
         self.data_dir = Path(data_dir)
         self.db_path = self.data_dir / "zotero.sqlite"
         if not self.db_path.exists():
             raise FileNotFoundError(f"Zotero database not found: {self.db_path}")
+        self.api = ZoteroLocalApi(api_url)
 
     def _resolve_pdf_path(self, path_field: str | None, link_mode: int, attachment_key: str) -> Path | None:
         """
@@ -166,19 +181,61 @@ class ZoteroClient:
 
         return None
 
-    def get_all_items_with_pdfs(self) -> list[ZoteroItem]:
-        """One item per Zotero item, using its oldest PDF attachment that exists on disk."""
-        conn = sqlite3.connect(f"file:{self.db_path}?mode=ro&immutable=1", uri=True)
-        conn.row_factory = sqlite3.Row
+    def _fetch_rows_from_file(self) -> list[sqlite3.Row] | None:
+        """Return the library's PDF rows, or None if Zotero has the database locked."""
+        uri = f"{self.db_path.absolute().as_uri()}?mode=ro"
+        # Zotero keeps recent changes in a -wal file while it is open. If there is none,
+        # the database is complete and immutable stops SQLite creating files beside it.
+        if not self.db_path.with_name(self.db_path.name + "-wal").exists():
+            uri += "&immutable=1"
 
+        conn = sqlite3.connect(uri, uri=True, timeout=0)
+        conn.row_factory = sqlite3.Row
         try:
-            cursor = conn.execute(self.ITEMS_WITH_PDFS_SQL)
-            rows = cursor.fetchall()
+            return conn.execute(self.ITEMS_WITH_PDFS_SQL).fetchall()
+        except sqlite3.OperationalError as e:
+            if "locked" in str(e):
+                return None
+            raise
         finally:
             conn.close()
 
+    def get_all_items_with_pdfs(
+        self,
+        item_keys: list[str] | None = None,
+        title_pattern: str | None = None,
+    ) -> list[ZoteroItem]:
+        """
+        Return one item per Zotero item, using its oldest PDF that exists on disk.
+
+        Parameters
+        ----------
+        item_keys : list of str, optional
+            Return only the items with these Zotero keys.
+        title_pattern : str, optional
+            Return only items whose title matches this case-insensitive regex.
+
+        Returns
+        -------
+        list of ZoteroItem
+            Items with a PDF attachment. ``pdf_path`` is None if no PDF is on disk.
+
+        Raises
+        ------
+        ZoteroUnavailableError
+            If Zotero is open and its local API cannot be read.
+        """
+        pattern = re.compile(title_pattern, re.IGNORECASE) if title_pattern else None
+        rows = self._fetch_rows_from_file()
+        if rows is None:
+            rows = self.api.fetch_rows(item_keys, pattern)
+
         items: dict[str, ZoteroItem] = {}
         for row in rows:
+            if item_keys is not None and row["itemKey"] not in item_keys:
+                continue
+            if pattern is not None and not pattern.search(row["title"]):
+                continue
             pdf_path = self._resolve_pdf_path(
                 row["path"],
                 row["linkMode"],
@@ -204,11 +261,5 @@ class ZoteroClient:
 
     def get_item(self, item_key: str) -> ZoteroItem | None:
         """Get a specific item by key."""
-        # For now, just filter from all items
-        # Could optimize with a WHERE clause if needed
-        all_items = self.get_all_items_with_pdfs()
-        for item in all_items:
-            if item.item_key == item_key:
-                return item
-        return None
-
+        items = self.get_all_items_with_pdfs(item_keys=[item_key])
+        return items[0] if items else None

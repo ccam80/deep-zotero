@@ -68,7 +68,11 @@ To disable vision extraction entirely:
 }
 ```
 
-### 3. Index your library
+### 3. Let the indexer read Zotero while it is open
+
+In Zotero, open Settings > Advanced and tick **Allow other applications on this computer to communicate with Zotero**. You can then add papers, index them and cite them without closing Zotero. If you leave the setting off, close Zotero before indexing.
+
+### 4. Index your library
 
 ```bash
 deep-zotero-index -v
@@ -80,7 +84,7 @@ To test with a subset first:
 deep-zotero-index --limit 10 -v
 ```
 
-This reads the Zotero SQLite database (read-only, safe while Zotero is open), extracts text/tables/figures from each PDF, chunks the text, embeds via Gemini, and stores everything in ChromaDB.
+This reads your Zotero library, extracts text/tables/figures from each PDF, chunks the text, embeds via Gemini, and stores everything in ChromaDB.
 
 CLI options:
 
@@ -88,7 +92,7 @@ CLI options:
 |------|-------------|
 | `--force` | Delete and rebuild index for all matching items |
 | `--limit N` | Only index N items |
-| `--item-key KEY` | Index a single Zotero item |
+| `--item-key KEY [KEY ...]` | Index only these Zotero items |
 | `--title PATTERN` | Regex filter on title (case-insensitive) |
 | `--no-vision` | Skip vision table extraction for this run |
 | `--config PATH` | Use a different config file |
@@ -98,7 +102,7 @@ The indexer is incremental — it only processes items not already in the index.
 
 You can also trigger indexing from the MCP client via the `index_library` tool.
 
-### 4. Check it works
+### 5. Check it works
 
 Call `get_index_stats` from Claude Code. It should report the documents and chunks just indexed.
 
@@ -256,7 +260,7 @@ Requires the document to have a DOI in Zotero.
 
 ### Index management
 
-**`index_library`** — Trigger indexing from the MCP client. Parameters: `force_reindex`, `limit`, `item_key`, `title_pattern`, `no_vision`.
+**`index_library`** — Trigger indexing from the MCP client. Parameters: `force_reindex`, `limit`, `item_key` (one key or a list), `title_pattern`, `no_vision`. To index papers you have just added, pass their keys as `item_key`. The result's `message` names any filter that matched no paper.
 
 **`get_index_stats`** — Document/chunk/table/figure counts, section coverage, journal coverage. Counts cover the entire collection. The result is cached in `index_stats.sqlite` next to the Chroma database and refreshed at the end of every indexing run; pass `refresh: true` to force a recount.
 

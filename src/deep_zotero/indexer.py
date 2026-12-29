@@ -19,6 +19,26 @@ from .models import ZoteroItem
 logger = logging.getLogger(__name__)
 
 
+def _unmatched_message(
+    items: list[ZoteroItem],
+    item_keys: list[str] | None,
+    title_pattern: str | None,
+) -> str | None:
+    """Return a message naming the filters that matched no paper, or None."""
+    found = {i.item_key for i in items}
+    missing = [key for key in item_keys or [] if key not in found]
+    if missing:
+        message = f"No Zotero item with a PDF on disk was found for: {', '.join(missing)}."
+        if title_pattern:
+            message += f" Items also had to have a title matching {title_pattern!r}."
+        return message
+    if not items and title_pattern:
+        return f"No Zotero item with a PDF on disk has a title matching {title_pattern!r}."
+    if not items:
+        return "No Zotero item with a PDF on disk was found."
+    return None
+
+
 def _config_hash(config: Config) -> str:
     """Hash of config values that affect indexed content.
 
@@ -132,7 +152,7 @@ class Indexer:
         self,
         force_reindex: bool = False,
         limit: int | None = None,
-        item_key: str | None = None,
+        item_key: str | list[str] | None = None,
         title_pattern: str | None = None,
     ) -> dict:
         """
@@ -141,28 +161,22 @@ class Indexer:
         Args:
             force_reindex: Delete and re-index matching items
             limit: Maximum number of items to index
-            item_key: If provided, only index this specific Zotero item key
+            item_key: If provided, only index the item or items with these Zotero keys
             title_pattern: If provided, only index items matching this regex pattern
 
         Returns:
-            Dict with 'results' (list[IndexResult]) and summary counts.
+            Dict with 'results' (list[IndexResult]), summary counts, and 'message',
+            which names any filter that matched no paper and is otherwise None.
         """
-        items = self.zotero.get_all_items_with_pdfs()
+        item_keys = [item_key] if isinstance(item_key, str) else item_key
+        items = self.zotero.get_all_items_with_pdfs(
+            item_keys=item_keys, title_pattern=title_pattern
+        )
         items = [i for i in items if i.pdf_path and i.pdf_path.exists()]
-        logger.info(f"Discovered {len(items)} papers with PDFs in Zotero library")
-
-        # Apply filters
-        if item_key:
-            items = [i for i in items if i.item_key == item_key]
-            if not items:
-                logger.error(f"No item found with key: {item_key}")
-                return {"results": [], "indexed": 0, "failed": 0, "empty": 0, "skipped": 0, "already_indexed": 0}
-
-        if title_pattern:
-            import re
-            pattern = re.compile(title_pattern, re.IGNORECASE)
-            items = [i for i in items if pattern.search(i.title)]
-            logger.info(f"Title filter: {len(items)} papers match '{title_pattern}'")
+        logger.info(f"Found {len(items)} matching papers with PDFs in Zotero library")
+        message = _unmatched_message(items, item_keys, title_pattern)
+        if message:
+            logger.warning(message)
 
         if limit:
             items = items[:limit]
@@ -401,7 +415,7 @@ class Indexer:
             f"{stats['total_chunks']} chunks"
         )
 
-        return {"results": results, **counts}
+        return {"results": results, "message": message, **counts}
 
     def _extract_single(self, item: ZoteroItem):
         """Extract one document with its vision work resolved (index_all batches vision instead)."""
