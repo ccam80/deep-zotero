@@ -1,4 +1,4 @@
-"""Items are read from Zotero's local API while Zotero has its database locked."""
+"""Read items from Zotero's local API while Zotero has its database locked."""
 import json
 import sqlite3
 import threading
@@ -234,7 +234,7 @@ class TestApiItems:
 
 
 def test_both_routes_choose_the_oldest_pdf(mock_zotero_db, zotero):
-    """The attachment added first has the later itemID in the database."""
+    """Choose by date added, even when the older PDF has the later itemID."""
     data_dir = mock_zotero_db.parent
     conn = sqlite3.connect(mock_zotero_db)
     conn.execute("UPDATE items SET dateAdded = '2024-02-02 00:00:00' WHERE itemID = 101")

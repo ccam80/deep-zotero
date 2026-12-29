@@ -844,12 +844,10 @@ def index_library(
 
     Extracts text, tables, and figures from PDFs, chunks them, and stores
     embeddings in ChromaDB. Incrementally indexes only new/changed documents
-    unless force_reindex is True. Papers added to Zotero in this session can
-    be indexed straight away.
+    unless force_reindex is True.
 
-    To index papers you have just added, pass their keys as item_key, which is
-    the fastest way to select them. Expect roughly 15-30 seconds per paper, so
-    pass a few keys per call.
+    To index papers you have just added to Zotero, pass their keys as item_key.
+    Pass a few keys per call, because you may wait 30 seconds or more per paper.
 
     Args:
         force_reindex: Delete and rebuild index for all matching items
@@ -859,8 +857,8 @@ def index_library(
         no_vision: Disable vision-based table extraction for this run
 
     Returns:
-        Summary with counts of indexed/failed/skipped items and quality stats.
-        message names any filter that matched no paper, and is otherwise null.
+        Summary with counts of indexed/failed/skipped items, quality stats, and
+        a message about any filter that matched no paper.
     """
     from .indexer import Indexer
     from .zotero_api import ZoteroUnavailableError

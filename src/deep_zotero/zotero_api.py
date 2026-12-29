@@ -1,4 +1,4 @@
-"""Client for the HTTP API that a running Zotero serves on this computer."""
+"""Read items from the Zotero application running on this computer."""
 import json
 import re
 import urllib.error
@@ -9,7 +9,7 @@ DEFAULT_API_URL = "http://127.0.0.1:23119/api"
 
 NON_BIBLIOGRAPHIC_TYPES = {"note", "attachment", "annotation"}
 
-# Zotero's names for stored files, with the linkMode numbers its database uses.
+# Map the API's names for stored files to the linkMode numbers in Zotero's database.
 STORED_LINK_MODES = {"imported_file": 0, "imported_url": 1}
 
 KEYS_PER_REQUEST = 200
@@ -18,7 +18,7 @@ TIMEOUT_SECONDS = 120
 
 
 class ZoteroUnavailableError(RuntimeError):
-    """Zotero has its database locked and its local API cannot be read."""
+    """Raised when neither Zotero's database nor its local API can be read."""
 
 
 class ZoteroLocalApi:
@@ -33,7 +33,7 @@ class ZoteroLocalApi:
 
     def __init__(self, base_url: str = DEFAULT_API_URL):
         self.base_url = base_url
-        # Bypass any configured proxy, which could not reach this computer's Zotero.
+        # Bypass any configured proxy, because Zotero only listens on this computer.
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def _get(self, path: str, **params: str) -> list[dict]:
@@ -96,7 +96,7 @@ class ZoteroLocalApi:
         item_keys: list[str] | None,
         title_pattern: re.Pattern | None,
     ) -> list[dict]:
-        """Return the rows ``fetch_rows`` describes for one library."""
+        """Return the PDF rows for one library, in the format of ``fetch_rows``."""
         keys = item_keys
         if keys is None:
             keys = [

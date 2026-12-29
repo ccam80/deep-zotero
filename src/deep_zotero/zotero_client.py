@@ -17,8 +17,8 @@ class ZoteroClient:
     """
     Read-only access to a Zotero library, whether or not Zotero is open.
 
-    Zotero locks its database while it is open, so the client reads the
-    database file when Zotero is closed and Zotero's local API when it is open.
+    Read the database file when Zotero is closed and Zotero's local API when it
+    is open, because Zotero locks the database.
 
     Parameters
     ----------
@@ -184,8 +184,7 @@ class ZoteroClient:
     def _fetch_rows_from_file(self) -> list[sqlite3.Row] | None:
         """Return the library's PDF rows, or None if Zotero has the database locked."""
         uri = f"{self.db_path.absolute().as_uri()}?mode=ro"
-        # Zotero keeps recent changes in a -wal file while it is open. If there is none,
-        # the database is complete and immutable stops SQLite creating files beside it.
+        # Open a database without a -wal file as immutable, so SQLite adds no files beside it.
         if not self.db_path.with_name(self.db_path.name + "-wal").exists():
             uri += "&immutable=1"
 

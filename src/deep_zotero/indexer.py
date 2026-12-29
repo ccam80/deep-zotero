@@ -165,8 +165,8 @@ class Indexer:
             title_pattern: If provided, only index items matching this regex pattern
 
         Returns:
-            Dict with 'results' (list[IndexResult]), summary counts, and 'message',
-            which names any filter that matched no paper and is otherwise None.
+            Dict with 'results' (list[IndexResult]), summary counts, and a 'message'
+            about any filter that matched no paper.
         """
         item_keys = [item_key] if isinstance(item_key, str) else item_key
         items = self.zotero.get_all_items_with_pdfs(
@@ -177,6 +177,11 @@ class Indexer:
         message = _unmatched_message(items, item_keys, title_pattern)
         if message:
             logger.warning(message)
+        if not items:
+            return {
+                "results": [], "message": message, "indexed": 0, "failed": 0,
+                "empty": 0, "skipped": 0, "already_indexed": 0,
+            }
 
         if limit:
             items = items[:limit]

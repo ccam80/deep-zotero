@@ -260,7 +260,7 @@ Requires the document to have a DOI in Zotero.
 
 ### Index management
 
-**`index_library`** — Trigger indexing from the MCP client. Parameters: `force_reindex`, `limit`, `item_key` (one key or a list), `title_pattern`, `no_vision`. To index papers you have just added, pass their keys as `item_key`. The result's `message` names any filter that matched no paper.
+**`index_library`** — Trigger indexing from the MCP client. Parameters: `force_reindex`, `limit`, `item_key` (one key or a list), `title_pattern`, `no_vision`. To index papers you have just added, pass their keys as `item_key`. Read `message` in the result to see which filters matched no paper.
 
 **`get_index_stats`** — Document/chunk/table/figure counts, section coverage, journal coverage. Counts cover the entire collection. The result is cached in `index_stats.sqlite` next to the Chroma database and refreshed at the end of every indexing run; pass `refresh: true` to force a recount.
 

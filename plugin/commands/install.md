@@ -17,7 +17,7 @@ Confirm:
 
 Locate the Zotero data directory, which contains `zotero.sqlite` and `storage/`. The default is `~/Zotero`. Confirm the path exists.
 
-Ask the user to open Zotero's Settings > Advanced and tick **Allow other applications on this computer to communicate with Zotero**. Indexing needs this setting whenever Zotero is open.
+Ask the user to open Zotero's Settings > Advanced and tick **Allow other applications on this computer to communicate with Zotero**. The user needs this setting to index papers while Zotero is open.
 
 ## 2. API keys
 
