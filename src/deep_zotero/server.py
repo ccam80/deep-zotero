@@ -835,7 +835,7 @@ def _get_table_reference_context(
 def index_library(
     force_reindex: bool = False,
     limit: int | None = None,
-    item_key: str | None = None,
+    item_key: str | list[str] | None = None,
     title_pattern: str | None = None,
     no_vision: bool = False,
 ) -> dict:
@@ -844,19 +844,25 @@ def index_library(
 
     Extracts text, tables, and figures from PDFs, chunks them, and stores
     embeddings in ChromaDB. Incrementally indexes only new/changed documents
-    unless force_reindex is True.
+    unless force_reindex is True. Updates citation keys, titles and tags for
+    the other selected documents.
+
+    To index papers you have just added to Zotero, pass their keys as item_key.
+    Pass a few keys per call, because you may wait 30 seconds or more per paper.
 
     Args:
         force_reindex: Delete and rebuild index for all matching items
         limit: Maximum number of items to index (None = all)
-        item_key: Index only this specific Zotero item key
+        item_key: Index only this Zotero item key, or this list of keys
         title_pattern: Regex pattern to filter items by title (case-insensitive)
         no_vision: Disable vision-based table extraction for this run
 
     Returns:
-        Summary with counts of indexed/failed/skipped items and quality stats
+        Summary with counts of indexed/failed/skipped items, quality stats, and
+        a message about any filter that matched no paper.
     """
     from .indexer import Indexer
+    from .zotero_api import ZoteroUnavailableError
 
     global _config
     if _config is None:
@@ -872,12 +878,15 @@ def index_library(
         config = dc_replace(_config, vision_enabled=False)
 
     indexer = Indexer(config)
-    result = indexer.index_all(
-        force_reindex=force_reindex,
-        limit=limit,
-        item_key=item_key,
-        title_pattern=title_pattern,
-    )
+    try:
+        result = indexer.index_all(
+            force_reindex=force_reindex,
+            limit=limit,
+            item_key=item_key,
+            title_pattern=title_pattern,
+        )
+    except ZoteroUnavailableError as e:
+        raise ToolError(str(e)) from e
 
     # Serialize IndexResult objects
     serialized_results = []
@@ -894,11 +903,13 @@ def index_library(
 
     return {
         "results": serialized_results,
+        "message": result["message"],
         "indexed": result["indexed"],
         "failed": result["failed"],
         "empty": result["empty"],
         "skipped": result["skipped"],
         "already_indexed": result["already_indexed"],
+        "metadata_updated": result["metadata_updated"],
         "quality_distribution": result.get("quality_distribution"),
         "extraction_stats": result.get("extraction_stats"),
     }

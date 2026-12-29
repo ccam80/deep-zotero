@@ -21,8 +21,12 @@ from .models import (
 class ZoteroClientProtocol(Protocol):
     """Interface for Zotero database access."""
 
-    def get_all_items_with_pdfs(self) -> list[ZoteroItem]:
-        """Get all Zotero items that have PDF attachments."""
+    def get_all_items_with_pdfs(
+        self,
+        item_keys: list[str] | None = None,
+        title_pattern: str | None = None,
+    ) -> list[ZoteroItem]:
+        """Get the Zotero items that have PDF attachments and match the filters."""
         ...
 
     def get_item(self, item_key: str) -> ZoteroItem | None:
@@ -95,6 +99,10 @@ class VectorStoreProtocol(Protocol):
 
     def delete_document(self, doc_id: str) -> None:
         """Delete all chunks for a document."""
+        ...
+
+    def update_document_meta(self, doc_id: str, doc_meta: dict) -> bool:
+        """Update a document's bibliographic metadata, keeping its embeddings."""
         ...
 
     def snapshot_document(self, doc_id: str) -> dict:

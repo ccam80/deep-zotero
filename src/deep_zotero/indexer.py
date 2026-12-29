@@ -19,6 +19,26 @@ from .models import ZoteroItem
 logger = logging.getLogger(__name__)
 
 
+def _unmatched_message(
+    items: list[ZoteroItem],
+    item_keys: list[str] | None,
+    title_pattern: str | None,
+) -> str | None:
+    """Return a message naming the filters that matched no paper, or None."""
+    found = {i.item_key for i in items}
+    missing = [key for key in item_keys or [] if key not in found]
+    if missing:
+        message = f"No Zotero item with a PDF on disk was found for: {', '.join(missing)}."
+        if title_pattern:
+            message += f" Items also had to have a title matching {title_pattern!r}."
+        return message
+    if not items and title_pattern:
+        return f"No Zotero item with a PDF on disk has a title matching {title_pattern!r}."
+    if not items:
+        return "No Zotero item with a PDF on disk was found."
+    return None
+
+
 def _config_hash(config: Config) -> str:
     """Hash of config values that affect indexed content.
 
@@ -100,6 +120,30 @@ class Indexer:
             h.update(f.read(65536))
         return h.hexdigest()
 
+    def _keep_indexed_pdf(self, item: ZoteroItem) -> None:
+        """Set ``item.pdf_path`` to the PDF already indexed, if it is still in Zotero."""
+        if not item.other_pdf_paths:
+            return
+        stored_hash = (self.store.get_document_meta(item.item_key) or {}).get("pdf_hash")
+        for path in [item.pdf_path, *item.other_pdf_paths]:
+            if self._pdf_hash(path) == stored_hash:
+                item.pdf_path = path
+                return
+
+    def _bibliographic_meta(self, item: ZoteroItem) -> dict:
+        """Return the item's Zotero details, in the format VectorStore stores."""
+        return {
+            "title": item.title,
+            "authors": item.authors,
+            "year": item.year,
+            "citation_key": item.citation_key,
+            "publication": item.publication,
+            "journal_quartile": self.journal_ranker.lookup(item.publication) or "",
+            "doi": item.doi,
+            "tags": item.tags,
+            "collections": item.collections,
+        }
+
     def _needs_reindex(self, item: ZoteroItem) -> tuple[bool, str]:
         """Check if a document needs (re)indexing based on PDF hash.
 
@@ -132,7 +176,7 @@ class Indexer:
         self,
         force_reindex: bool = False,
         limit: int | None = None,
-        item_key: str | None = None,
+        item_key: str | list[str] | None = None,
         title_pattern: str | None = None,
     ) -> dict:
         """
@@ -141,28 +185,28 @@ class Indexer:
         Args:
             force_reindex: Delete and re-index matching items
             limit: Maximum number of items to index
-            item_key: If provided, only index this specific Zotero item key
+            item_key: If provided, only index the item or items with these Zotero keys
             title_pattern: If provided, only index items matching this regex pattern
 
         Returns:
-            Dict with 'results' (list[IndexResult]) and summary counts.
+            Dict with 'results' (list[IndexResult]), summary counts, and a 'message'
+            about any filter that matched no paper.
         """
-        items = self.zotero.get_all_items_with_pdfs()
+        item_keys = [item_key] if isinstance(item_key, str) else item_key
+        items = self.zotero.get_all_items_with_pdfs(
+            item_keys=item_keys, title_pattern=title_pattern
+        )
         items = [i for i in items if i.pdf_path and i.pdf_path.exists()]
-        logger.info(f"Discovered {len(items)} papers with PDFs in Zotero library")
-
-        # Apply filters
-        if item_key:
-            items = [i for i in items if i.item_key == item_key]
-            if not items:
-                logger.error(f"No item found with key: {item_key}")
-                return {"results": [], "indexed": 0, "failed": 0, "empty": 0, "skipped": 0, "already_indexed": 0}
-
-        if title_pattern:
-            import re
-            pattern = re.compile(title_pattern, re.IGNORECASE)
-            items = [i for i in items if pattern.search(i.title)]
-            logger.info(f"Title filter: {len(items)} papers match '{title_pattern}'")
+        logger.info(f"Found {len(items)} matching papers with PDFs in Zotero library")
+        message = _unmatched_message(items, item_keys, title_pattern)
+        if message:
+            logger.warning(message)
+        if not items:
+            return {
+                "results": [], "message": message, "indexed": 0, "failed": 0,
+                "empty": 0, "skipped": 0, "already_indexed": 0,
+                "metadata_updated": 0,
+            }
 
         if limit:
             items = items[:limit]
@@ -196,8 +240,10 @@ class Indexer:
         results: list[IndexResult] = []
         to_index: list[ZoteroItem] = []
         reindex_reasons: dict[str, str] = {}
+        metadata_updated = 0
 
         for item in items:
+            self._keep_indexed_pdf(item)
             if item.item_key in indexed_ids:
                 needs_reindex, reason = self._needs_reindex(item)
                 if needs_reindex:
@@ -206,6 +252,11 @@ class Indexer:
                     reindex_reasons[item.item_key] = reason
                     logger.info(f"Reindexing {item.item_key}: {reason}")
                 else:
+                    if self.store.update_document_meta(
+                        item.item_key, self._bibliographic_meta(item)
+                    ):
+                        metadata_updated += 1
+                        logger.info(f"Updated metadata from Zotero for {item.item_key}")
                     continue
 
             if item.item_key in empty_docs:
@@ -388,6 +439,7 @@ class Indexer:
             "empty": sum(1 for r in results if r.status == "empty"),
             "skipped": sum(1 for r in results if r.status == "skipped"),
             "already_indexed": len(indexed_ids),
+            "metadata_updated": metadata_updated,
             "quality_distribution": quality_distribution,
             "extraction_stats": aggregated_extraction_stats,
         }
@@ -402,7 +454,7 @@ class Indexer:
             f"{stats['total_chunks']} chunks"
         )
 
-        return {"results": results, **counts}
+        return {"results": results, "message": message, **counts}
 
     def _extract_single(self, item: ZoteroItem):
         """Extract one document with its vision work resolved (index_all batches vision instead)."""
@@ -462,20 +514,9 @@ class Indexer:
             return 0, 0, f"{len(extraction.pages)} pages, {total_chars} chars but no chunks created", extraction.stats, quality_grade
         logger.debug(f"  Created {len(chunks)} chunks")
 
-        # Look up journal quartile
-        journal_quartile = self.journal_ranker.lookup(item.publication)
-
         # Store text chunks
         doc_meta = {
-            "title": item.title,
-            "authors": item.authors,
-            "year": item.year,
-            "citation_key": item.citation_key,
-            "publication": item.publication,
-            "journal_quartile": journal_quartile or "",
-            "doi": item.doi,
-            "tags": item.tags,
-            "collections": item.collections,
+            **self._bibliographic_meta(item),
             "pdf_hash": self._pdf_hash(item.pdf_path),
             "quality_grade": quality_grade,
         }
@@ -553,6 +594,7 @@ class Indexer:
         item = self.zotero.get_item(item_key)
         if not item:
             return 0
+        self._keep_indexed_pdf(item)
         extraction = self._extract_single(item)
         n_chunks, _n_tables, _reason, _stats, _quality = self._replace_document(item, extraction)
         return n_chunks

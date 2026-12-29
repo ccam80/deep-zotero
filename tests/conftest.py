@@ -118,6 +118,7 @@ def mock_zotero_db(tmp_path: Path) -> Path:
     """
     db_path = tmp_path / "zotero.sqlite"
     conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA synchronous=OFF")
 
     conn.executescript("""
         -- Core item tables

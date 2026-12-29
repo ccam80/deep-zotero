@@ -17,6 +17,8 @@ Confirm:
 
 Locate the Zotero data directory, which contains `zotero.sqlite` and `storage/`. The default is `~/Zotero`. Confirm the path exists.
 
+Ask the user to open Zotero's Settings > Advanced and tick **Allow other applications on this computer to communicate with Zotero**. The user needs this setting to index papers while Zotero is open.
+
 ## 2. API keys
 
 Ask the user for the keys they have:
@@ -73,7 +75,7 @@ Start small:
 uvx --from "deep-zotero[vision]" deep-zotero-index --limit 5 -v
 ```
 
-Confirm it reads the Zotero DB, extracts, embeds, and writes to ChromaDB without errors. Then offer a full index by dropping `--limit`, or let the user trigger it later through the `index_library` MCP tool.
+Confirm it reads the Zotero library, extracts, embeds, and writes to ChromaDB without errors. Then offer a full index by dropping `--limit`, or let the user trigger it later through the `index_library` MCP tool.
 
 ## 6. Verify end to end
 

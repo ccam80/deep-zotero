@@ -5,6 +5,7 @@ import sys
 
 from .config import Config
 from .indexer import Indexer
+from .zotero_api import ZoteroUnavailableError
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -21,8 +22,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Maximum number of items to index",
     )
     parser.add_argument(
-        "--item-key", type=str, default=None,
-        help="Index only this specific Zotero item key",
+        "--item-key", type=str, nargs="+", default=None, metavar="KEY",
+        help="Index only the items with these Zotero keys",
     )
     parser.add_argument(
         "--title", type=str, default=None,
@@ -59,17 +60,24 @@ def main(argv: list[str] | None = None) -> int:
         config.vision_enabled = False
 
     indexer = Indexer(config)
-    result = indexer.index_all(
-        force_reindex=args.force,
-        limit=args.limit,
-        item_key=args.item_key,
-        title_pattern=args.title,
-    )
+    try:
+        result = indexer.index_all(
+            force_reindex=args.force,
+            limit=args.limit,
+            item_key=args.item_key,
+            title_pattern=args.title,
+        )
+    except ZoteroUnavailableError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
 
     # Print summary
     print(f"\nIndexing complete:")
+    if result["message"]:
+        print(f"  {result['message']}")
     print(f"  Indexed:         {result['indexed']}")
     print(f"  Already indexed: {result['already_indexed']}")
+    print(f"  Details updated: {result['metadata_updated']}")
     print(f"  Skipped (empty): {result['skipped']}")
     print(f"  Failed:          {result['failed']}")
     print(f"  Empty:           {result['empty']}")

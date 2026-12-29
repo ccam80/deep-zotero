@@ -35,6 +35,8 @@ def indexer(mock_config, pdf: Path):
     ix.zotero = zotero
     ix.store = store
     ix._vision_api = None
+    ix.journal_ranker = MagicMock()
+    ix.journal_ranker.lookup.return_value = None
     ix._empty_docs_path = mock_config.chroma_db_path / "empty_docs.json"
     ix._config_hash_path = mock_config.chroma_db_path / "config_hash.txt"
     return ix
@@ -199,3 +201,91 @@ class TestSnapshotRestore:
 
         assert indexer.reindex_document("NOPE") == 0
         indexer.store.delete_document.assert_not_called()
+
+
+class TestIndexedPdfIsKept:
+    @pytest.fixture
+    def newer(self, tmp_path: Path) -> Path:
+        p = tmp_path / "newer.pdf"
+        p.write_bytes(b"%PDF-1.4\nother content\n%%EOF")
+        return p
+
+    def test_indexed_pdf_is_kept_over_an_older_one(self, indexer: Indexer, newer: Path):
+        item = indexer.zotero.get_all_items_with_pdfs.return_value[0]
+        item.other_pdf_paths = [newer]
+        indexer.store.get_document_meta.return_value = {"pdf_hash": Indexer._pdf_hash(newer)}
+
+        with patch("deep_zotero.indexer.extract_document") as extract:
+            result = indexer.index_all()
+
+        extract.assert_not_called()
+        assert result["already_indexed"] == 1
+
+    def test_forced_reindex_uses_the_indexed_pdf(self, indexer: Indexer, newer: Path):
+        item = indexer.zotero.get_all_items_with_pdfs.return_value[0]
+        item.other_pdf_paths = [newer]
+        indexer.store.get_document_meta.return_value = {"pdf_hash": Indexer._pdf_hash(newer)}
+        indexer._index_extraction = MagicMock(return_value=(5, 0, "", {}, "A"))
+
+        with patch("deep_zotero.indexer.extract_document", return_value=MagicMock(pending_vision=None)) as extract:
+            indexer.index_all(force_reindex=True)
+
+        assert extract.call_args.args[0] == newer
+
+    def test_oldest_pdf_is_used_when_the_indexed_one_is_gone(self, indexer: Indexer, pdf: Path, newer: Path):
+        item = indexer.zotero.get_all_items_with_pdfs.return_value[0]
+        item.other_pdf_paths = [newer]
+        indexer._index_extraction = MagicMock(return_value=(5, 0, "", {}, "A"))
+
+        with patch("deep_zotero.indexer.extract_document", return_value=MagicMock(pending_vision=None)) as extract:
+            indexer.index_all()
+
+        assert extract.call_args.args[0] == pdf
+
+
+class TestMetadataUpdate:
+    META = {"title": "Doc", "authors": "Smith, J.", "tags": "a; b", "pdf_hash": "h", "quality_grade": "A"}
+
+    @pytest.fixture
+    def store(self, temp_db_path: Path):
+        from deep_zotero.models import Chunk
+        from deep_zotero.vector_store import VectorStore
+
+        embedder = MagicMock(dimensions=3)
+        embedder.embed.side_effect = lambda texts, **_: [[1.0, 0.0, 0.0] for _ in texts]
+        store = VectorStore(temp_db_path, embedder)
+        chunks = [
+            Chunk(text=f"text {n}", chunk_index=n, page_num=1, char_start=0, char_end=6,
+                  section="results", section_confidence=1.0)
+            for n in range(2)
+        ]
+        store.add_chunks("DOC1", self.META, chunks)
+        embedder.embed.reset_mock()
+        return store
+
+    def test_every_chunk_is_updated_without_embedding(self, store):
+        assert store.update_document_meta("DOC1", {**self.META, "citation_key": "smith2024"})
+
+        chunks = store.snapshot_document("DOC1")
+        assert [m["citation_key"] for m in chunks["metadatas"]] == ["smith2024"] * 2
+        assert {m["section"] for m in chunks["metadatas"]} == {"results"}
+        assert {m["pdf_hash"] for m in chunks["metadatas"]} == {"h"}
+        assert sorted(chunks["documents"]) == ["text 0", "text 1"]
+        assert chunks["embeddings"] == [[1.0, 0.0, 0.0]] * 2
+        store.embedder.embed.assert_not_called()
+
+    def test_tag_order_is_not_a_change(self, store):
+        assert not store.update_document_meta("DOC1", {**self.META, "tags": "b; a"})
+
+    def test_unknown_document_is_not_updated(self, store):
+        assert not store.update_document_meta("MISSING", self.META)
+
+    def test_index_all_counts_updates_without_extracting(self, indexer: Indexer, pdf: Path):
+        indexer.store.get_document_meta.return_value = {"pdf_hash": Indexer._pdf_hash(pdf)}
+        indexer.store.update_document_meta.return_value = True
+
+        with patch("deep_zotero.indexer.extract_document") as extract:
+            result = indexer.index_all()
+
+        extract.assert_not_called()
+        assert result["metadata_updated"] == 1
