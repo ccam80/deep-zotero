@@ -98,7 +98,7 @@ CLI options:
 | `--config PATH` | Use a different config file |
 | `-v` | Debug logging |
 
-The indexer is incremental — it only processes items not already in the index. Use `--force` after changing `chunk_size`, `embedding_dimensions`, or `ocr_language`.
+The indexer is incremental — it only processes items not already in the index. If you change a citation key, title or tag in Zotero, run the indexer again to update it in the index. Use `--force` after changing `chunk_size`, `embedding_dimensions`, or `ocr_language`.
 
 You can also trigger indexing from the MCP client via the `index_library` tool.
 

@@ -120,6 +120,30 @@ class Indexer:
             h.update(f.read(65536))
         return h.hexdigest()
 
+    def _keep_indexed_pdf(self, item: ZoteroItem) -> None:
+        """Set ``item.pdf_path`` to the PDF already indexed, if it is still in Zotero."""
+        if not item.other_pdf_paths:
+            return
+        stored_hash = (self.store.get_document_meta(item.item_key) or {}).get("pdf_hash")
+        for path in [item.pdf_path, *item.other_pdf_paths]:
+            if self._pdf_hash(path) == stored_hash:
+                item.pdf_path = path
+                return
+
+    def _bibliographic_meta(self, item: ZoteroItem) -> dict:
+        """Return the item's Zotero details, in the format VectorStore stores."""
+        return {
+            "title": item.title,
+            "authors": item.authors,
+            "year": item.year,
+            "citation_key": item.citation_key,
+            "publication": item.publication,
+            "journal_quartile": self.journal_ranker.lookup(item.publication) or "",
+            "doi": item.doi,
+            "tags": item.tags,
+            "collections": item.collections,
+        }
+
     def _needs_reindex(self, item: ZoteroItem) -> tuple[bool, str]:
         """Check if a document needs (re)indexing based on PDF hash.
 
@@ -181,6 +205,7 @@ class Indexer:
             return {
                 "results": [], "message": message, "indexed": 0, "failed": 0,
                 "empty": 0, "skipped": 0, "already_indexed": 0,
+                "metadata_updated": 0,
             }
 
         if limit:
@@ -214,8 +239,10 @@ class Indexer:
         results: list[IndexResult] = []
         to_index: list[ZoteroItem] = []
         reindex_reasons: dict[str, str] = {}
+        metadata_updated = 0
 
         for item in items:
+            self._keep_indexed_pdf(item)
             if item.item_key in indexed_ids:
                 needs_reindex, reason = self._needs_reindex(item)
                 if needs_reindex:
@@ -224,6 +251,11 @@ class Indexer:
                     reindex_reasons[item.item_key] = reason
                     logger.info(f"Reindexing {item.item_key}: {reason}")
                 else:
+                    if self.store.update_document_meta(
+                        item.item_key, self._bibliographic_meta(item)
+                    ):
+                        metadata_updated += 1
+                        logger.info(f"Updated metadata from Zotero for {item.item_key}")
                     continue
 
             if item.item_key in empty_docs:
@@ -406,6 +438,7 @@ class Indexer:
             "empty": sum(1 for r in results if r.status == "empty"),
             "skipped": sum(1 for r in results if r.status == "skipped"),
             "already_indexed": len(indexed_ids),
+            "metadata_updated": metadata_updated,
             "quality_distribution": quality_distribution,
             "extraction_stats": aggregated_extraction_stats,
         }
@@ -480,20 +513,9 @@ class Indexer:
             return 0, 0, f"{len(extraction.pages)} pages, {total_chars} chars but no chunks created", extraction.stats, quality_grade
         logger.debug(f"  Created {len(chunks)} chunks")
 
-        # Look up journal quartile
-        journal_quartile = self.journal_ranker.lookup(item.publication)
-
         # Store text chunks
         doc_meta = {
-            "title": item.title,
-            "authors": item.authors,
-            "year": item.year,
-            "citation_key": item.citation_key,
-            "publication": item.publication,
-            "journal_quartile": journal_quartile or "",
-            "doi": item.doi,
-            "tags": item.tags,
-            "collections": item.collections,
+            **self._bibliographic_meta(item),
             "pdf_hash": self._pdf_hash(item.pdf_path),
             "quality_grade": quality_grade,
         }
@@ -571,6 +593,7 @@ class Indexer:
         item = self.zotero.get_item(item_key)
         if not item:
             return 0
+        self._keep_indexed_pdf(item)
         extraction = self._extract_single(item)
         n_chunks, _n_tables, _reason, _stats, _quality = self._replace_document(item, extraction)
         return n_chunks

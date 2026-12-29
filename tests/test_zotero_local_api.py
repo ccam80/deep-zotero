@@ -283,6 +283,7 @@ class TestIndexMessage:
         indexer.store = MagicMock()
         indexer.store.get_indexed_doc_ids.return_value = {"ABC12345"}
         indexer._vision_api = None
+        indexer.journal_ranker = MagicMock()
         indexer._empty_docs_path = mock_config.chroma_db_path / "empty_docs.json"
         indexer._config_hash_path = mock_config.chroma_db_path / "config_hash.txt"
         indexer._needs_reindex = lambda item: (False, "current")

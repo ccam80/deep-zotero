@@ -33,6 +33,7 @@ class ZoteroItem:
     doi: str = ""             # Digital Object Identifier
     tags: str = ""            # Semicolon-separated Zotero tags
     collections: str = ""     # Semicolon-separated collection names
+    other_pdf_paths: list[Path] = field(default_factory=list)  # Newer PDFs of the same item
 
 
 # =============================================================================

@@ -27,6 +27,33 @@ def _ref_chunk_index(ref_map: dict, element_type: str, item) -> int:
     return -1
 
 
+def _bibliographic_fields(doc_meta: dict) -> dict:
+    """Return the chunk metadata for the details a user enters in Zotero."""
+    authors = doc_meta.get("authors", "")
+    tags = doc_meta.get("tags", "")
+    return {
+        "doc_title": doc_meta.get("title", ""),
+        "authors": authors,
+        "authors_lower": authors.lower(),  # For case-insensitive search
+        "year": doc_meta.get("year") or 0,
+        "citation_key": doc_meta.get("citation_key", ""),
+        "publication": doc_meta.get("publication", ""),
+        "journal_quartile": doc_meta.get("journal_quartile", ""),
+        "doi": doc_meta.get("doi", ""),
+        "tags": tags,
+        "tags_lower": tags.lower(),  # For case-insensitive search
+        "collections": doc_meta.get("collections", ""),
+    }
+
+
+def _ignoring_order(fields: dict) -> dict:
+    """Return the fields with tags and collections as sets, for comparison."""
+    return {
+        name: set(value.split("; ")) if name in ("tags", "tags_lower", "collections") else value
+        for name, value in fields.items()
+    }
+
+
 class EmbeddingDimensionMismatchError(Exception):
     """Raised when embedder dimensions don't match existing index."""
 
@@ -105,16 +132,7 @@ class VectorStore:
         metadatas = [
             {
                 "doc_id": doc_id,
-                "doc_title": doc_meta.get("title", ""),
-                "authors": doc_meta.get("authors", ""),
-                "authors_lower": doc_meta.get("authors", "").lower(),  # For case-insensitive search
-                "year": doc_meta.get("year") or 0,
-                "citation_key": doc_meta.get("citation_key", ""),
-                "publication": doc_meta.get("publication", ""),
-                "doi": doc_meta.get("doi", ""),
-                "tags": doc_meta.get("tags", ""),
-                "tags_lower": doc_meta.get("tags", "").lower(),  # For case-insensitive search
-                "collections": doc_meta.get("collections", ""),
+                **_bibliographic_fields(doc_meta),
                 "pdf_hash": doc_meta.get("pdf_hash", ""),  # Feature 6: for update detection
                 "quality_grade": doc_meta.get("quality_grade", ""),  # Feature 11: extraction quality
                 "page_num": c.page_num,
@@ -124,7 +142,6 @@ class VectorStore:
                 "char_end": c.char_end,
                 "section": c.section,
                 "section_confidence": c.section_confidence,
-                "journal_quartile": doc_meta.get("journal_quartile", ""),
                 "chunk_type": "text",
             }
             for c in chunks
@@ -170,17 +187,7 @@ class VectorStore:
         metadatas = [
             {
                 "doc_id": doc_id,
-                "doc_title": doc_meta.get("title", ""),
-                "authors": doc_meta.get("authors", ""),
-                "authors_lower": doc_meta.get("authors", "").lower(),
-                "year": doc_meta.get("year") or 0,
-                "citation_key": doc_meta.get("citation_key", ""),
-                "publication": doc_meta.get("publication", ""),
-                "doi": doc_meta.get("doi", ""),
-                "tags": doc_meta.get("tags", ""),
-                "tags_lower": doc_meta.get("tags", "").lower(),
-                "collections": doc_meta.get("collections", ""),
-                "journal_quartile": doc_meta.get("journal_quartile", ""),
+                **_bibliographic_fields(doc_meta),
                 "pdf_hash": doc_meta.get("pdf_hash", ""),  # Feature 6: for update detection
                 "quality_grade": doc_meta.get("quality_grade", ""),  # Feature 11: extraction quality
                 "page_num": t.page_num,
@@ -237,17 +244,7 @@ class VectorStore:
 
             metadata = {
                 "doc_id": doc_id,
-                "doc_title": doc_meta.get("title", ""),
-                "authors": doc_meta.get("authors", ""),
-                "authors_lower": doc_meta.get("authors", "").lower(),
-                "year": doc_meta.get("year") or 0,
-                "citation_key": doc_meta.get("citation_key", ""),
-                "publication": doc_meta.get("publication", ""),
-                "doi": doc_meta.get("doi", ""),
-                "tags": doc_meta.get("tags", ""),
-                "tags_lower": doc_meta.get("tags", "").lower(),
-                "collections": doc_meta.get("collections", ""),
-                "journal_quartile": doc_meta.get("journal_quartile", ""),
+                **_bibliographic_fields(doc_meta),
                 "pdf_hash": doc_meta.get("pdf_hash", ""),
                 "quality_grade": doc_meta.get("quality_grade", ""),
                 "chunk_type": "figure",
@@ -360,6 +357,34 @@ class VectorStore:
     def delete_document(self, doc_id: str) -> None:
         """Remove all chunks for a document."""
         self.collection.delete(where={"doc_id": {"$eq": doc_id}})
+
+    def update_document_meta(self, doc_id: str, doc_meta: dict) -> bool:
+        """
+        Update a document's bibliographic metadata, keeping its embeddings.
+
+        Parameters
+        ----------
+        doc_id : str
+            Zotero item key of an indexed document.
+        doc_meta : dict
+            Current metadata, with the same keys as for ``add_chunks``.
+
+        Returns
+        -------
+        bool
+            True if the stored metadata was out of date.
+        """
+        stored = self.get_document_meta(doc_id)
+        if stored is None:
+            return False
+        fields = _bibliographic_fields(doc_meta)
+        current = {name: stored.get(name, "") for name in fields}
+        if _ignoring_order(current) == _ignoring_order(fields):
+            return False
+
+        ids = self.collection.get(where={"doc_id": {"$eq": doc_id}}, include=[])["ids"]
+        self.collection.update(ids=ids, metadatas=[fields] * len(ids))
+        return True
 
     def snapshot_document(self, doc_id: str) -> dict:
         """Copy a document's chunks, embeddings and metadata so restore_document can put them back."""

@@ -242,6 +242,8 @@ class ZoteroClient:
             )
             existing = items.get(row["itemKey"])
             if existing is not None and (existing.pdf_path is not None or pdf_path is None):
+                if pdf_path is not None:
+                    existing.other_pdf_paths.append(pdf_path)
                 continue
             items[row["itemKey"]] = ZoteroItem(
                 item_key=row["itemKey"],

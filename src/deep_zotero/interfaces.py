@@ -101,6 +101,10 @@ class VectorStoreProtocol(Protocol):
         """Delete all chunks for a document."""
         ...
 
+    def update_document_meta(self, doc_id: str, doc_meta: dict) -> bool:
+        """Update a document's bibliographic metadata, keeping its embeddings."""
+        ...
+
     def snapshot_document(self, doc_id: str) -> dict:
         """Copy a document's chunks so they can be restored."""
         ...
