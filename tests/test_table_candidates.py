@@ -118,6 +118,17 @@ def test_denied_crop_gives_no_table_and_no_retry(tmp_path, crop):
     assert ext.full_markdown == "Prose in two columns."
 
 
+@pytest.mark.parametrize("from_vision, expected", [
+    ("Cost by method", "Table 4: Cost by rnethod"),
+    ("Table 4: Cost by method", "Table 4: Cost by method"),
+])
+def test_table_keeps_its_number(tmp_path, from_vision, expected):
+    """Check that you get the caption from the page's text only if the model omits the number."""
+    api = _FakeVision([_response(headers=["A"], rows=[["1"]], caption=from_vision)])
+    ext = _resolve(tmp_path, api, caption_text="Table 4: Cost by rnethod")
+    assert [t.caption for t in ext.tables] == [expected]
+
+
 def test_failed_layout_crop_is_repeated_without_the_rest_of_the_page(tmp_path):
     """Check that you repeat the same crop when you cannot parse the first response."""
     api = _FakeVision(

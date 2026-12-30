@@ -1429,7 +1429,10 @@ def _build_tables_from_responses(
             continue
 
         cleaned_headers, cleaned_rows = clean_cells(resp.headers, resp.rows)
-        caption_text = resp.caption if resp.caption else crop_info.caption_text
+        caption_text = resp.caption or crop_info.caption_text
+        # Use the caption from the page's text when the model leaves out the table number.
+        if _parse_caption_number(crop_info.caption_text) and not _parse_caption_number(caption_text):
+            caption_text = crop_info.caption_text
 
         from_fullpage.append(resp is _fullpage.get(i))
         tables.append(ExtractedTable(
