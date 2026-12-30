@@ -653,6 +653,40 @@ def compute_all_crops(
     return results
 
 
+def rotated_size(
+    bbox: tuple[float, float, float, float], rotation: int,
+) -> tuple[float, float]:
+    """Return the width and height of a region after you turn it by `rotation` degrees."""
+    x0, y0, x1, y1 = bbox
+    return (y1 - y0, x1 - x0) if rotation % 180 else (x1 - x0, y1 - y0)
+
+
+def to_page_rect(
+    rect: tuple[float, float, float, float],
+    region: tuple[float, float, float, float],
+    rotation: int,
+) -> tuple[float, float, float, float]:
+    """Convert a box in a turned region to page coordinates.
+
+    Parameters
+    ----------
+    rect : tuple of float
+        Box measured from the top left corner of the turned region.
+    region : tuple of float
+        Region in page coordinates.
+    rotation : int
+        Clockwise degrees by which the region is turned, a multiple of 90.
+
+    Returns
+    -------
+    tuple of float
+        Box in page coordinates.
+    """
+    turn = pymupdf.Matrix(rotation)
+    corner = (pymupdf.Rect(region) * turn).tl
+    return tuple((pymupdf.Rect(rect) + (*corner, *corner)) * ~turn)
+
+
 def _split_into_strips(
     bbox: tuple[float, float, float, float],
     overlap_frac: float = 0.15,
@@ -696,6 +730,7 @@ def render_table_region(
     dpi_floor: int = 150,
     dpi_cap: int = 300,
     strip_dpi_threshold: int = 200,
+    rotation: int = 0,
 ) -> list[tuple[bytes, str]]:
     """Render a table region as one or more PNGs.
 
@@ -714,56 +749,46 @@ def render_table_region(
         strip_dpi_threshold: Multi-strip trigger. If height > width
             and effective_dpi < this value, split into strips.
             Default 200 for initial crops. Pass 250 for re-crops.
+        rotation: Clockwise degrees by which to turn the region, a multiple of 90.
     """
-    x0, y0, x1, y1 = bbox
-    width_in = (x1 - x0) / 72
-    height_in = (y1 - y0) / 72
+    width, height = rotated_size(bbox, rotation)
+    width_in = width / 72
+    height_in = height / 72
     long_edge_in = max(width_in, height_in)
     effective_dpi = 1568 / long_edge_in
 
+    # We split the turned region so that we keep whole lines of text in each strip.
+    regions = [(0.0, 0.0, width, height)]
     if height_in > width_in and effective_dpi < strip_dpi_threshold:
-        sub_bboxes = _split_into_strips(bbox)
-        results: list[tuple[bytes, str]] = []
-        for sx0, sy0, sx1, sy1 in sub_bboxes:
-            strip_width_in = (sx1 - sx0) / 72
-            optimal_dpi = max(dpi_floor, min(dpi_cap, int(1568 / strip_width_in)))
-            clip = pymupdf.Rect(sx0, sy0, sx1, sy1)
-            mat = pymupdf.Matrix(optimal_dpi / 72, optimal_dpi / 72)
-            pix = page.get_pixmap(matrix=mat, clip=clip)
-            results.append((pix.tobytes("png"), "image/png"))
-        return results
-    else:
-        optimal_dpi = max(dpi_floor, min(dpi_cap, int(1568 / long_edge_in)))
-        clip = pymupdf.Rect(x0, y0, x1, y1)
-        mat = pymupdf.Matrix(optimal_dpi / 72, optimal_dpi / 72)
-        pix = page.get_pixmap(matrix=mat, clip=clip)
-        return [(pix.tobytes("png"), "image/png")]
+        regions = _split_into_strips(regions[0])
+        long_edge_in = width_in
+    dpi = max(dpi_floor, min(dpi_cap, int(1568 / long_edge_in)))
+    matrix = pymupdf.Matrix(dpi / 72, dpi / 72).prerotate(rotation)
+
+    images: list[tuple[bytes, str]] = []
+    for region in regions:
+        clip = pymupdf.Rect(to_page_rect(region, bbox, rotation))
+        images.append((page.get_pixmap(matrix=matrix, clip=clip).tobytes("png"), "image/png"))
+    return images
 
 
 def compute_recrop_bbox(
     original_bbox: tuple[float, float, float, float],
     bbox_pct: list[float],
+    rotation: int = 0,
 ) -> tuple[float, float, float, float]:
     """Convert re-crop percentages to absolute PDF coordinates.
 
     Args:
         original_bbox: The original crop region (x0, y0, x1, y1) in PDF points.
         bbox_pct: [x0_pct, y0_pct, x1_pct, y1_pct] where each value is 0-100,
-            relative to the original crop dimensions.
+            relative to the original crop dimensions as rendered.
+        rotation: Clockwise degrees by which the crop was turned when rendered.
 
     Returns:
         Absolute (x0, y0, x1, y1) in PDF points, clamped to original bbox.
     """
-    ox0, oy0, ox1, oy1 = original_bbox
-    w = ox1 - ox0
-    h = oy1 - oy0
-
-    def clamp(v: float, lo: float, hi: float) -> float:
-        return max(lo, min(hi, v))
-
-    x0 = ox0 + clamp(bbox_pct[0], 0.0, 100.0) / 100.0 * w
-    y0 = oy0 + clamp(bbox_pct[1], 0.0, 100.0) / 100.0 * h
-    x1 = ox0 + clamp(bbox_pct[2], 0.0, 100.0) / 100.0 * w
-    y1 = oy0 + clamp(bbox_pct[3], 0.0, 100.0) / 100.0 * h
-
-    return (x0, y0, x1, y1)
+    width, height = rotated_size(original_bbox, rotation)
+    x0, y0, x1, y1 = (max(0.0, min(100.0, pct)) / 100.0 for pct in bbox_pct)
+    crop = (x0 * width, y0 * height, x1 * width, y1 * height)
+    return to_page_rect(crop, original_bbox, rotation)

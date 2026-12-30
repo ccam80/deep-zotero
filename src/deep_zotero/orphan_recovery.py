@@ -14,15 +14,12 @@ import re
 
 import pymupdf
 
+from .feature_extraction.captions import _NUM_GROUP, _parse_caption_number
 from .models import ExtractedFigure, ExtractedTable, SectionSpan, PageExtraction
 
 logger = logging.getLogger(__name__)
 
-# Caption number extraction — matches plain digits or appendix-style (A.1, S1)
-_CAPTION_NUM_RE = re.compile(r"(\d+|[A-Z]\.\d+|S\d+)")
-
 # Relaxed caption patterns for gap search (not block-start anchored)
-_NUM_GROUP = r"(\d+|[IVXLCDM]+|[A-Z]\.\d+|S\d+)"
 _FIG_REF_RE = re.compile(
     rf"(?:Figure|Fig\.?)\s+{_NUM_GROUP}\s*[.:(\u2014\u2013-]",
     re.IGNORECASE,
@@ -127,9 +124,9 @@ def _recover_captions(
 
     for idx, item in enumerate(items):
         if item.caption:
-            m = _CAPTION_NUM_RE.search(item.caption)
-            if m:
-                assigned_nums[m.group(1)] = idx
+            num = _parse_caption_number(item.caption)
+            if num:
+                assigned_nums[num] = idx
         else:
             orphan_indices.append(idx)
 
@@ -334,8 +331,7 @@ def _search_page_text_for_caption(
             if not m:
                 continue
 
-            num = int(m.group(1))
-            if num != target_num:
+            if m.group(1) != str(target_num):
                 continue
 
             # Reject body-text references by checking preceding context

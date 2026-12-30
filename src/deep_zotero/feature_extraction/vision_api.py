@@ -45,6 +45,7 @@ class TableVisionSpec:
     raw_text: str
     caption: str | None = None
     garbled: bool = False
+    rotation: int = 0  # clockwise degrees by which to turn the crop, a multiple of 90
 
 
 @dataclass
@@ -340,7 +341,7 @@ class VisionAPI:
         doc = pymupdf.open(str(spec.pdf_path))
         try:
             page = doc[spec.page_num - 1]
-            strips = render_table_region(page, spec.bbox)
+            strips = render_table_region(page, spec.bbox, rotation=spec.rotation)
             return [
                 (base64.b64encode(png_bytes).decode("ascii"), media_type)
                 for png_bytes, media_type in strips

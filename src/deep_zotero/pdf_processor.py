@@ -8,7 +8,7 @@ from __future__ import annotations
 import logging
 import re
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -29,11 +29,16 @@ from .models import (
 from .section_classifier import categorize_heading
 from .feature_extraction.vision_extract import compute_all_crops, compute_recrop_bbox
 from .feature_extraction.postprocessors.cell_cleaning import clean_cells
-from .feature_extraction.captions import find_all_captions
+from .feature_extraction.captions import _parse_caption_number, find_all_captions
+from .feature_extraction.sideways import (
+    SidewaysRegion,
+    extract_sideways_page,
+    find_sideways_region,
+)
 from .orphan_recovery import run_recovery
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Container
 
     from .feature_extraction.vision_api import VisionAPI, TableVisionSpec
 
@@ -48,6 +53,12 @@ _MAX_STAMP_TEXT_SHARE = 0.15
 # We treat a page as an image from this share of image coverage upwards.
 _MIN_OCR_IMAGE_SHARE = 0.5
 _OCR_DPI = 150
+
+# We drop page text when at least this share of its words and numbers is in a vision table.
+_MIN_TABLE_BOX_OVERLAP = 0.5
+_MIN_TEXT_BOX_OVERLAP = 0.8
+# We need this many words and numbers to recognise table text outside a table or picture box.
+_MIN_TEXT_BOX_TOKENS = 4
 
 # Pattern for filtering page identifiers from section-header boxes (e.g. "R1356")
 _PAGE_ID_RE = re.compile(r"^R?\d+$")
@@ -75,6 +86,17 @@ class _CropInfo:
     page_num: int
     caption_text: str
     crop_bbox: tuple[float, float, float, float]
+    rotation: int = 0            # clockwise degrees by which to turn the crop
+    raw_text: str | None = None  # OCR text of a sideways crop
+    text_boxes: list["_TextBox"] = field(default_factory=list)
+
+
+@dataclass
+class _TextBox:
+    """Place in a page's markdown of the text from one layout box."""
+    start: int
+    end: int
+    box_class: str
 
 
 @dataclass
@@ -332,6 +354,14 @@ def _has_text_layer(page: "pymupdf.Page") -> bool:
     return legible >= _MIN_TEXT_LAYER_CHARS
 
 
+def _is_image_page(page: "pymupdf.Page") -> bool:
+    """Return True if at least ``_MIN_OCR_IMAGE_SHARE`` of a page is covered by images."""
+    images = pymupdf.Rect()
+    for image in page.get_image_info():
+        images |= pymupdf.Rect(image["bbox"]) & page.rect
+    return not images.is_empty and abs(images) >= _MIN_OCR_IMAGE_SHARE * abs(page.rect)
+
+
 def _find_unread_pages(doc: "pymupdf.Document") -> list[int]:
     """Return the image pages on which you can read only stamps repeated across pages.
 
@@ -345,16 +375,9 @@ def _find_unread_pages(doc: "pymupdf.Document") -> list[int]:
     list of int
         Zero-based numbers of the pages that you need OCR to read.
     """
-    unread = []
-    for page in doc:
-        images = pymupdf.Rect()
-        for image in page.get_image_info():
-            images |= pymupdf.Rect(image["bbox"]) & page.rect
-        covered = not images.is_empty and (
-            abs(images) >= _MIN_OCR_IMAGE_SHARE * abs(page.rect)
-        )
-        if covered and not _has_text_layer(page):
-            unread.append(page.number)
+    unread = [
+        page.number for page in doc if _is_image_page(page) and not _has_text_layer(page)
+    ]
     if not unread:
         return []
 
@@ -372,8 +395,17 @@ def _find_unread_pages(doc: "pymupdf.Document") -> list[int]:
     return [i for i in unread if all(n_pages[text] > 1 for text in visible[i])]
 
 
-def _ocr_unless_text_layer() -> "Callable | None":
+def _ocr_unless_text_layer(
+    run_ocr: "Callable | None", skip: "Container[int]"
+) -> "Callable | None":
     """Return an OCR callback that skips pages with a text layer.
+
+    Parameters
+    ----------
+    run_ocr : callable or None
+        OCR callback selected by pymupdf4llm, or None if no OCR engine is installed.
+    skip : container of int
+        Zero-based numbers of further pages to skip.
 
     Returns
     -------
@@ -381,15 +413,50 @@ def _ocr_unless_text_layer() -> "Callable | None":
         Callback for the ``ocr_function`` argument of ``pymupdf4llm.to_markdown``,
         or None if no OCR engine is installed.
     """
-    run_ocr = select_ocr_function()
     if run_ocr is None:
         return None
 
     def ocr_page(page, **kwargs):
-        if not _has_text_layer(page):
+        if page.number not in skip and not _has_text_layer(page):
             run_ocr(page, **kwargs)
 
     return ocr_page
+
+
+def _find_sideways_pages(
+    doc: "pymupdf.Document", run_ocr: "Callable | None", language: str
+) -> dict[int, SidewaysRegion]:
+    """Find the scanned pages whose content is printed sideways.
+
+    Parameters
+    ----------
+    doc : pymupdf.Document
+        Document to search.
+    run_ocr : callable or None
+        OCR callback selected by pymupdf4llm, or None if no OCR engine is installed.
+    language : str
+        Tesseract language code.
+
+    Returns
+    -------
+    dict of int to SidewaysRegion
+        Sideways region of each such page, by zero-based page number.
+    """
+    if run_ocr is None:
+        return {}
+    regions = {}
+    for page in doc:
+        if not _is_image_page(page):
+            continue
+        visible = [
+            pymupdf.Rect(span["bbox"])
+            for span in page.get_texttrace()
+            if not _is_hidden(span)
+        ]
+        region = find_sideways_region(page, visible, run_ocr, language)
+        if region is not None:
+            regions[page.number] = region
+    return regions
 
 
 def _restore_hidden_pages(
@@ -470,13 +537,25 @@ def extract_document(
         header=False,
         footer=False,
         show_progress=False,
-        ocr_function=_ocr_unless_text_layer(),
         ocr_language=ocr_language,
     )
+    run_ocr = select_ocr_function()
 
     with pymupdf.open(str(pdf_path)) as source:
+        sideways = _find_sideways_pages(source, run_ocr, ocr_language)
+        kwargs["ocr_function"] = _ocr_unless_text_layer(run_ocr, skip=sideways)
         page_chunks: list[dict] = pymupdf4llm.to_markdown(source, **kwargs)
         _restore_hidden_pages(source, page_chunks, kwargs)
+
+        # Keep text that looks like a header because we have already set the real one aside.
+        upright_kwargs = {
+            **kwargs, "header": True, "footer": True, "use_ocr": False, "invisible_text": "KEEP",
+        }
+        for i, region in sideways.items():
+            page_chunks[i].update(extract_sideways_page(
+                source[i], region, run_ocr, ocr_language,
+                lambda doc: pymupdf4llm.to_markdown(doc, **upright_kwargs),
+            ))
     _restore_blank_pages(pdf_path, page_chunks, kwargs)
 
     # Build pages and full markdown
@@ -526,8 +605,7 @@ def extract_document(
     fig_idx = 0
 
     # Per-page data collected for batch vision extraction
-    # Each entry: (page_num, page, detected_caption, crop_bbox)
-    _table_crops: list[tuple[int, "pymupdf.Page", object, tuple]] = []
+    crop_infos: list[_CropInfo] = []
 
     for chunk in page_chunks:
         pnum = chunk.get("metadata", {}).get("page_number", 1)
@@ -544,6 +622,13 @@ def extract_document(
                 continue
 
         all_captions_on_page = find_all_captions(page)
+        region = sideways.get(pnum - 1)
+        if region is not None:
+            # Ignore captions read from stray characters in the hidden text of a sideways region.
+            all_captions_on_page = [
+                c for c in all_captions_on_page
+                if not _has_center_in(c.bbox, region.bbox)
+            ]
 
         page_figs = _extract_figures_for_page(
             page, pnum, chunk, write_images, images_dir, doc,
@@ -556,33 +641,33 @@ def extract_document(
 
         if vision_api is not None:
             for cap, crop_bbox in compute_all_crops(page, all_captions_on_page, caption_type="table"):
-                _table_crops.append((pnum, page, cap, crop_bbox))
+                crop_infos.append(_CropInfo(
+                    page_num=pnum,
+                    caption_text=cap.text,
+                    crop_bbox=crop_bbox,
+                    text_boxes=_text_boxes_in_crop(chunk, crop_bbox),
+                ))
+            if region is not None:
+                crop_infos.append(_CropInfo(
+                    page_num=pnum,
+                    caption_text="",
+                    crop_bbox=region.bbox,
+                    rotation=region.rotation,
+                    raw_text=chunk["text"],
+                    text_boxes=_text_boxes_in_crop(chunk, region.bbox),
+                ))
 
     # --- Vision spec collection (deferred — actual API call in resolve_pending_vision) ---
     tables: list[ExtractedTable] = []
     pending: PendingVisionWork | None = None
 
-    if vision_api is not None and _table_crops:
-        from .feature_extraction.vision_api import TableVisionSpec
-
-        specs: list[TableVisionSpec] = []
-        crop_infos: list[_CropInfo] = []
-        for seq_idx, (pnum, page, cap, crop_bbox) in enumerate(_table_crops):
-            raw_text = page.get_text("text", clip=pymupdf.Rect(crop_bbox))
-            specs.append(TableVisionSpec(
-                table_id=f"p{pnum}_t{seq_idx}",
-                pdf_path=pdf_path,
-                page_num=pnum,
-                bbox=crop_bbox,
-                raw_text=raw_text,
-                caption=cap.text,
-                garbled=False,
-            ))
-            crop_infos.append(_CropInfo(
-                page_num=pnum,
-                caption_text=cap.text,
-                crop_bbox=crop_bbox,
-            ))
+    if crop_infos:
+        specs = [
+            _vision_spec(
+                doc, pdf_path, info, f"p{info.page_num}_t{seq_idx}", info.crop_bbox,
+            )
+            for seq_idx, info in enumerate(crop_infos)
+        ]
         pending = PendingVisionWork(specs=specs, crop_infos=crop_infos, pdf_path=pdf_path)
 
     # --- Figure post-processing (independent of tables) ---
@@ -640,6 +725,199 @@ def extract_document(
 # ---------------------------------------------------------------------------
 
 
+def _vision_spec(
+    doc: "pymupdf.Document",
+    pdf_path: Path,
+    crop_info: _CropInfo,
+    table_id: str,
+    bbox: tuple[float, float, float, float],
+) -> "TableVisionSpec":
+    """Return the vision request for one crop of a table.
+
+    Parameters
+    ----------
+    doc : pymupdf.Document
+        Open document that contains the table.
+    pdf_path : Path
+        Path of the document.
+    crop_info : _CropInfo
+        Table to extract.
+    table_id : str
+        Identifier for the request.
+    bbox : tuple of float
+        Crop to send, in page coordinates.
+
+    Returns
+    -------
+    TableVisionSpec
+        Request for the vision API.
+    """
+    from .feature_extraction.vision_api import TableVisionSpec
+
+    raw_text = crop_info.raw_text
+    if raw_text is None:
+        raw_text = doc[crop_info.page_num - 1].get_text("text", clip=pymupdf.Rect(bbox))
+    return TableVisionSpec(
+        table_id=table_id,
+        pdf_path=pdf_path,
+        page_num=crop_info.page_num,
+        bbox=bbox,
+        raw_text=raw_text,
+        caption=crop_info.caption_text,
+        garbled=False,
+        rotation=crop_info.rotation,
+    )
+
+
+def _has_center_in(
+    box: tuple[float, float, float, float], region: tuple[float, float, float, float]
+) -> bool:
+    """Return True if the center of a box is inside a region."""
+    x0, y0, x1, y1 = box
+    return pymupdf.Point((x0 + x1) / 2, (y0 + y1) / 2) in pymupdf.Rect(region)
+
+
+def _text_boxes_in_crop(
+    chunk: dict, crop_bbox: tuple[float, float, float, float]
+) -> list[_TextBox]:
+    """Return the layout boxes centered in a crop, in the order of the page's text.
+
+    Parameters
+    ----------
+    chunk : dict
+        pymupdf4llm chunk of the page.
+    crop_bbox : tuple of float
+        Crop in page coordinates.
+
+    Returns
+    -------
+    list of _TextBox
+        Boxes that have text, with offsets into the ligature-normalized page text.
+    """
+    text = chunk.get("text", "")
+    boxes = []
+    for box in chunk.get("page_boxes", []):
+        pos = box.get("pos")
+        if not pos or not text[pos[0]:pos[1]].strip():
+            continue
+        if _has_center_in(box["bbox"], crop_bbox):
+            start, end = (len(_normalize_ligatures(text[:p]) or "") for p in pos)
+            boxes.append(_TextBox(start, end, box.get("class", "")))
+    return sorted(boxes, key=lambda b: b.start)
+
+
+def _text_tokens(text: str) -> Counter:
+    """Count the numbers and the words of two or more letters in markdown text."""
+    text = re.sub(r"<!--.*?-->|</?\w+>", " ", text, flags=re.DOTALL)
+    return Counter(re.findall(r"\d+|[^\W\d_]{2,}", text.lower()))
+
+
+def _overlap(tokens: Counter, reference: Counter) -> float:
+    """Return the share of `tokens` that is also in `reference`, or 0 if there are none."""
+    return (tokens & reference).total() / tokens.total() if tokens else 0.0
+
+
+def _find_table_text(
+    markdown: str, boxes: list[_TextBox], table: ExtractedTable
+) -> list[_TextBox]:
+    """Find the page text that repeats a table extracted by vision.
+
+    Compare words and numbers, so that you keep any text missing from the vision table.
+
+    Parameters
+    ----------
+    markdown : str
+        Text of the page.
+    boxes : list of _TextBox
+        Layout boxes in the table's crop, in the order of the page's text.
+    table : ExtractedTable
+        Table extracted from the crop.
+
+    Returns
+    -------
+    list of _TextBox
+        Boxes with the table and its caption, or an empty list if the table is in none of them.
+    """
+    cells = [*table.headers, *(cell for row in table.rows for cell in row), table.footnotes]
+    table_tokens = _text_tokens(" ".join(cells))
+    caption_tokens = _text_tokens(table.caption or "")
+
+    captions: list[_TextBox] = []
+    bodies: list[_TextBox] = []
+    for box in boxes:
+        tokens = _text_tokens(markdown[box.start:box.end])
+        body = tokens - caption_tokens
+        if box.box_class in ("table", "picture"):
+            is_body = _overlap(body, table_tokens) >= _MIN_TABLE_BOX_OVERLAP
+        else:
+            is_body = (
+                body.total() >= _MIN_TEXT_BOX_TOKENS
+                and _overlap(body, table_tokens) >= _MIN_TEXT_BOX_OVERLAP
+            )
+        if is_body:
+            bodies.append(box)
+        elif not bodies and _overlap(tokens, caption_tokens) >= _MIN_TEXT_BOX_OVERLAP:
+            captions.append(box)
+    return captions + bodies if bodies else []
+
+
+def _drop_table_text(
+    ext: DocumentExtraction, crop_infos: list[_CropInfo], tables: list[ExtractedTable]
+) -> None:
+    """Replace, in place, the page text of each vision table with the table's caption.
+
+    Parameters
+    ----------
+    ext : DocumentExtraction
+        Extraction whose pages, full text and sections to update.
+    crop_infos : list of _CropInfo
+        Crops from which the tables were extracted.
+    tables : list of ExtractedTable
+        Tables extracted by vision.
+    """
+    pages = {p.page_num: p for p in ext.pages}
+    boxes = {(info.page_num, tuple(info.crop_bbox)): info.text_boxes for info in crop_infos}
+
+    # Collect each edit as (start, end, replacement) with offsets into the full text.
+    edits: dict[tuple[int, int], str] = {}
+    for table in tables:
+        page = pages[table.page_num]
+        found = _find_table_text(
+            page.markdown, boxes.get((table.page_num, tuple(table.bbox)), []), table,
+        )
+        for i, box in enumerate(found):
+            caption = f"{table.caption}\n\n" if i == 0 and table.caption else ""
+            edits.setdefault((page.char_start + box.start, page.char_start + box.end), caption)
+    if not edits:
+        return
+
+    def shift(offset: int) -> int:
+        moved = offset
+        for (start, end), text in edits.items():
+            if end <= offset:
+                moved += len(text) - (end - start)
+            elif start < offset:
+                moved -= offset - start
+        return moved
+
+    for page in ext.pages:
+        page_end = page.char_start + len(page.markdown)
+        # We edit from the end so that we can still use the earlier offsets.
+        for (start, end), text in sorted(edits.items(), reverse=True):
+            if page.char_start <= start and end <= page_end:
+                a, b = start - page.char_start, end - page.char_start
+                page.markdown = page.markdown[:a] + text + page.markdown[b:]
+    for page in ext.pages:
+        page.char_start = shift(page.char_start)
+    ext.full_markdown = "\n".join(p.markdown for p in ext.pages)
+
+    sections = [
+        replace(s, char_start=shift(s.char_start), char_end=shift(s.char_end))
+        for s in ext.sections
+    ]
+    ext.sections = [s for s in sections if s.char_start < s.char_end]
+
+
 def resolve_pending_vision(
     extractions: dict[str, DocumentExtraction],
     vision_api: "VisionAPI",
@@ -659,8 +937,6 @@ def resolve_pending_vision(
             ``pending_vision`` set by ``extract_document()``.
         vision_api: VisionAPI instance.
     """
-    from .feature_extraction.vision_api import TableVisionSpec
-
     # --- Collect all specs across all documents ---
     all_specs: list[TableVisionSpec] = []
     mapping: list[tuple[str, int]] = []  # (doc_key, local_index)
@@ -731,19 +1007,11 @@ def resolve_pending_vision(
                 # Recrop: parsed OK, model says crop needs adjustment
                 if resp.recrop_needed and resp.recrop_bbox_pct is not None:
                     new_bbox = compute_recrop_bbox(
-                        crop_info.crop_bbox, resp.recrop_bbox_pct,
+                        crop_info.crop_bbox, resp.recrop_bbox_pct, crop_info.rotation,
                     )
-                    new_raw_text = page.get_text(
-                        "text", clip=pymupdf.Rect(new_bbox),
-                    )
-                    b2_specs.append(TableVisionSpec(
-                        table_id=f"{doc_key}__recrop_p{crop_info.page_num}_t{local_idx}",
-                        pdf_path=pending.pdf_path,
-                        page_num=crop_info.page_num,
-                        bbox=new_bbox,
-                        raw_text=new_raw_text,
-                        caption=crop_info.caption_text,
-                        garbled=False,
+                    b2_specs.append(_vision_spec(
+                        doc, pending.pdf_path, crop_info,
+                        f"{doc_key}__recrop_p{crop_info.page_num}_t{local_idx}", new_bbox,
                     ))
                     b2_mapping.append((doc_key, local_idx, "recrop"))
                     continue
@@ -758,17 +1026,11 @@ def resolve_pending_vision(
                     needs_fullpage = True
 
                 if needs_fullpage:
-                    full_rect = page.rect
-                    full_bbox = (full_rect.x0, full_rect.y0, full_rect.x1, full_rect.y1)
-                    raw_text = page.get_text("text")
-                    b2_specs.append(TableVisionSpec(
-                        table_id=f"{doc_key}__fullpage_p{crop_info.page_num}_t{local_idx}",
-                        pdf_path=pending.pdf_path,
-                        page_num=crop_info.page_num,
-                        bbox=full_bbox,
-                        raw_text=raw_text,
-                        caption=crop_info.caption_text,
-                        garbled=False,
+                    rect = page.rect
+                    b2_specs.append(_vision_spec(
+                        doc, pending.pdf_path, crop_info,
+                        f"{doc_key}__fullpage_p{crop_info.page_num}_t{local_idx}",
+                        (rect.x0, rect.y0, rect.x1, rect.y1),
                     ))
                     b2_mapping.append((doc_key, local_idx, "fullpage"))
         finally:
@@ -820,17 +1082,11 @@ def resolve_pending_vision(
             for local_idx, _rc_resp in need_followup:
                 crop_info = pending.crop_infos[local_idx]
                 page = doc[crop_info.page_num - 1]
-                full_rect = page.rect
-                full_bbox = (full_rect.x0, full_rect.y0, full_rect.x1, full_rect.y1)
-                raw_text = page.get_text("text")
-                b3_specs.append(TableVisionSpec(
-                    table_id=f"{doc_key}__fullpage_p{crop_info.page_num}_t{local_idx}",
-                    pdf_path=pending.pdf_path,
-                    page_num=crop_info.page_num,
-                    bbox=full_bbox,
-                    raw_text=raw_text,
-                    caption=crop_info.caption_text,
-                    garbled=False,
+                rect = page.rect
+                b3_specs.append(_vision_spec(
+                    doc, pending.pdf_path, crop_info,
+                    f"{doc_key}__fullpage_p{crop_info.page_num}_t{local_idx}",
+                    (rect.x0, rect.y0, rect.x1, rect.y1),
                 ))
                 b3_mapping.append((doc_key, local_idx))
         finally:
@@ -876,7 +1132,13 @@ def resolve_pending_vision(
         doc = pymupdf.open(str(pending.pdf_path))
         try:
             if tables:
-                _assign_heading_captions(doc, tables)
+                # Skip sideways tables because the text above them is the running head.
+                sideways = {
+                    (c.page_num, tuple(c.crop_bbox)) for c in pending.crop_infos if c.rotation
+                }
+                _assign_heading_captions(
+                    doc, [t for t in tables if (t.page_num, t.bbox) not in sideways],
+                )
                 _assign_continuation_captions(tables)
                 for t in tables:
                     t.caption = _normalize_ligatures(t.caption)
@@ -897,6 +1159,8 @@ def resolve_pending_vision(
             # page_chunks not available here; pass empty list — recovery
             # still works via caption scanning on the open doc.
             run_recovery(doc, ext.figures, tables, [])
+
+            _drop_table_text(ext, pending.crop_infos, tables)
 
             completeness = _compute_completeness(
                 doc, ext.pages, ext.sections, tables, ext.figures, ext.stats,
@@ -1888,21 +2152,19 @@ def _compute_completeness(
 
     # Unmatched captions: caption numbers found on pages but not on any
     # extracted object's caption.  This is a set-level check (not just count).
-    _cap_num_re = re.compile(r"(?:Table|Tab\.?|Figure|Fig\.?)\s+(\d+)", re.IGNORECASE)
-
     matched_fig_nums: set[str] = set()
     for f in figures:
         if f.caption:
-            m = _cap_num_re.search(f.caption)
-            if m:
-                matched_fig_nums.add(m.group(1))
+            num = _parse_caption_number(f.caption)
+            if num:
+                matched_fig_nums.add(num)
 
     matched_tab_nums: set[str] = set()
     for t in tables:
         if t.caption:
-            m = _cap_num_re.search(t.caption)
-            if m:
-                matched_tab_nums.add(m.group(1))
+            num = _parse_caption_number(t.caption)
+            if num:
+                matched_tab_nums.add(num)
 
     unmatched_fig = sorted(fig_nums - matched_fig_nums, key=lambda x: (len(x), x))
     unmatched_tab = sorted(tab_nums - matched_tab_nums, key=lambda x: (len(x), x))
