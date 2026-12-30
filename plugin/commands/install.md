@@ -67,7 +67,7 @@ Without `TESSDATA_PREFIX`, scanned pages report `"OCR disabled because Tesseract
 
 ## 5. Index the library (first real run — spends money)
 
-Nothing is searchable until this runs. It makes real Gemini and Anthropic calls, so **confirm with the user first** — vision is about $0.30 per 1,000 pages, plus less than $0.01 per table, through the Haiku batch API.
+Nothing is searchable until this runs. It makes real Gemini and Anthropic calls, so **confirm with the user first** — vision is about $0.36 per 1,000 pages, plus less than $0.01 per table, through the Haiku batch API.
 
 Start small:
 
