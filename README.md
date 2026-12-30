@@ -5,7 +5,7 @@ Semantic search over a Zotero library. PDFs are extracted (text, tables, figures
 ## What it extracts
 
 - **Text** — section-aware chunks with overlap, classified by document section (abstract, methods, results, etc.)
-- **Tables** — copied cell for cell to markdown, with their captions and notes. Heading rows and headings inside a table stay where they are printed. In the page text you find an extracted table's caption instead of its cells.
+- **Tables** — copied cell for cell to markdown, with their captions and notes. You see heading rows and headings inside a table where they are printed. In the page text you find an extracted table's caption instead of its cells.
 - **Figures** — saved as PNGs, searchable by caption text. Figures without a caption are left out.
 
 The indexer sends an image of every page, at the highest resolution the model accepts, to Claude Haiku 5.5. In one answer the model returns each figure and table with its box and caption, and the cells of each table. The model can ask for other pages of the document, for example to see where a continued table began, and for enlarged areas of the page. It then answers again with what it asked for. A page that the model reports as sideways is sent again, turned upright. With vision disabled, or without an Anthropic key, you index text only.

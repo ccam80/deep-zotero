@@ -217,7 +217,7 @@ class ExtractedTable:
         if self.caption:
             lines.append(f"**{self.caption}**\n")
 
-        # Markdown needs a row above the rule, so a table without headers has its first row there.
+        # Put the first row above the rule when there are no headers, because markdown needs a row there.
         rows = [self.headers, *self.rows] if self.headers else self.rows
         for i, row in enumerate(rows):
             padded = row + [""] * (self.num_cols - len(row))

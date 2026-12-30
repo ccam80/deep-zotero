@@ -16,7 +16,7 @@ _MAX_IMAGE_EDGE = 2576
 _MAX_IMAGE_TOKENS = 4784
 _IMAGE_PATCH = 28
 
-# A page gains no detail above this resolution.
+# We render no finer than this because a page has no more detail to show.
 _MAX_DPI = 600
 
 PAGE_SYSTEM = """You read the figures and tables on one page of a document.
@@ -192,7 +192,7 @@ def _largest_dpi(width: float, height: float) -> int:
 
 
 def _render(page: pymupdf.Page, clip: pymupdf.Rect, turn: int) -> tuple[pymupdf.Pixmap, float]:
-    """Render part of a page, turned, as large as you can send it, with its points per pixel."""
+    """Return the largest image you can send of part of a page, turned, and its points per pixel."""
     width, height = (clip.height, clip.width) if turn % 180 else (clip.width, clip.height)
     dpi = _largest_dpi(width, height)
     matrix = pymupdf.Matrix(dpi / 72, dpi / 72).prerotate(turn)
@@ -214,7 +214,7 @@ def render_page(page: pymupdf.Page, turn: int = 0) -> tuple[pymupdf.Pixmap, Page
     image : pymupdf.Pixmap
         Image of the page.
     view : PageView
-        View that converts boxes in the image to page coordinates.
+        Use it to convert boxes in the image to page coordinates.
     """
     image, points_per_pixel = _render(page, page.rect, turn)
     return image, PageView(tuple(page.rect), turn, points_per_pixel)

@@ -73,7 +73,7 @@ _BATCH_PRICE_FACTOR = 0.5
 # Leave room for thinking because Anthropic counts it towards this limit.
 _MAX_TOKENS = 64000
 
-# The model answers for a page at most this many times, the last time without asking for more.
+# We give the model at most this many turns for a page.
 _MAX_TURNS = 3
 
 # We send at most this many other pages and zoomed areas in a turn, to limit its cost.
@@ -505,7 +505,7 @@ class VisionAPI:
         if turns:
             logger.info("Vision: %d pages are sideways", len(turns))
             turned = self._ask_about_pages([s for s in specs if s.page_id in turns], {}, turns)
-            # A page without an answer for its turned image keeps the answer for its first image.
+            # Keep the answer for the first image of a page that has no answer for its turned image.
             for page_id in set(turns) - set(turned):
                 del turns[page_id]
             new.update(turned)
@@ -518,7 +518,7 @@ class VisionAPI:
                 new = self._ask_about_pages(asking, answers, turns)
             for page_id, answer in new.items():
                 answers.setdefault(page_id, []).append(answer)
-            # A page without a new answer keeps its last one.
+            # Keep the last answer of a page that has no new one.
             asking = [s for s in asking if s.page_id in new and new[s.page_id].needs_more]
             if not asking:
                 break

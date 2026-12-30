@@ -197,7 +197,7 @@ def _build_tables(
     Returns
     -------
     tables : list of ExtractedTable
-        Tables in page order. Each table's box includes its caption.
+        Tables in page order, each with the box around the table and its caption.
     tables_unread : int
         Number of tables left out because the model returned no cells for them.
     """

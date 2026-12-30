@@ -186,7 +186,7 @@ class TestReadPages:
     def _ask(self, specs, *answers):
         """Return the items read, and the requests of each round after the first.
 
-        Each round gets the next answer. None stands for a round without answers.
+        Pass one answer for each round, or None for a round without answers.
         """
         api = _make_api()
         rounds = []
