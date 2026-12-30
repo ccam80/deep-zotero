@@ -29,11 +29,12 @@ First give turn, the clockwise degrees by which to turn the page image so that i
 Return every figure and every table on the page. For each one give:
 - kind: "figure" or "table".
 - box: the box around the whole figure or table, with all of its panels, labels and notes.
-- caption: its full caption as printed, starting with its label, or "" if it has none.
+- caption: its full caption or title as printed, starting with its label, or "" if it has none.
 - caption_box: the box around its caption, or [] if it has none.
 - number: its number as printed in the caption, such as "4", "II" or "A1", or "" if it has none.
-- continued: true if it is a later part of a table that began on an earlier page. Then give \
-the caption and number of that table.
+- continued: true if it is a later part of a table that began on an earlier page. Its full \
+caption is then printed where the table began, so ask to see that page, and give the caption \
+and number from there.
 - rows: for a table, a copy of the table, cell for cell. For a figure, [].
 - notes: for a table, the notes printed under it, or "".
 
