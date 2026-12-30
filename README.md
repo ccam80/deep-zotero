@@ -98,7 +98,7 @@ CLI options:
 | `--config PATH` | Use a different config file |
 | `-v` | Debug logging |
 
-The indexer is incremental — it only processes items not already in the index. If you change a citation key, title or tag in Zotero, run the indexer again to update it in the index. Use `--force` after changing `chunk_size`, `embedding_dimensions`, or `ocr_language`.
+The indexer is incremental — it only processes items not already in the index. If you change a citation key, title or tag in Zotero, run the indexer again to update it in the index. When you run the indexer without `--item-key` or `--title`, it also removes the papers that are not in Zotero. A PDF needs a parent item in Zotero to be indexed. Use `--force` after changing `chunk_size`, `embedding_dimensions`, or `ocr_language`.
 
 You can also trigger indexing from the MCP client via the `index_library` tool.
 
@@ -213,7 +213,7 @@ search_papers("impedance measurement", chunk_types=["table"])
 
 Table results add `table_index`, `caption`, `num_rows` and `num_cols`, with the
 table markdown in `passage`. Figure results add `figure_index`, `caption` and
-`image_path` (the extracted PNG), with the caption in `passage`.
+`image_path` (the extracted PNG, or empty if there is no image of the figure), with the caption in `passage`.
 
 Table and figure chunks carry `section` values of `table` and `figure` rather
 than the section they appeared in. Both weigh 1.0 in reranking.

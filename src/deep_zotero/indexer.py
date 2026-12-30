@@ -15,6 +15,13 @@ from .embedder import create_embedder
 from .vector_store import VectorStore
 from .journal_ranker import JournalRanker
 from .models import ZoteroItem
+from .figure_images import (
+    delete_paper_images,
+    discard_image_dir,
+    figures_root,
+    keep_only_image_dir,
+    new_image_dir,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -182,6 +189,8 @@ class Indexer:
         """
         Index all PDFs in Zotero library.
 
+        If you select all items, also remove the papers that are not in Zotero.
+
         Args:
             force_reindex: Delete and re-index matching items
             limit: Maximum number of items to index
@@ -205,8 +214,13 @@ class Indexer:
             return {
                 "results": [], "message": message, "indexed": 0, "failed": 0,
                 "empty": 0, "skipped": 0, "already_indexed": 0,
-                "metadata_updated": 0,
+                "metadata_updated": 0, "removed": 0,
             }
+
+        empty_docs = self._load_empty_docs()
+        removed: set[str] = set()
+        if not item_keys and not title_pattern:
+            removed = self._remove_unlisted_papers({i.item_key for i in items}, empty_docs)
 
         if limit:
             items = items[:limit]
@@ -214,7 +228,6 @@ class Indexer:
 
         # Docs to replace; deleted only once their new extraction is ready to store.
         pending_delete: set[str] = set()
-        empty_docs = self._load_empty_docs()
         if force_reindex:
             existing = self.store.get_indexed_doc_ids()
             item_keys = {i.item_key for i in items}
@@ -292,8 +305,8 @@ class Indexer:
         }
 
         # ---- Phase 1: Extract all documents (vision specs collected but deferred) ----
-        figures_dir = self.config.chroma_db_path.parent / "figures"
         doc_extractions: dict[str, tuple[ZoteroItem, object]] = {}  # item_key -> (item, extraction)
+        image_dirs: dict[str, Path] = {}
 
         total_to_extract = len(to_index)
         extraction_times: list[float] = []
@@ -302,6 +315,7 @@ class Indexer:
 
         for i, item in enumerate(tqdm(to_index, desc="Extracting"), 1):
             t0 = time.perf_counter()
+            image_dir = new_image_dir(self._figures_root, item.item_key)
             try:
                 logger.debug(
                     f"Starting extraction {item.item_key}: "
@@ -310,12 +324,14 @@ class Indexer:
                 extraction = extract_document(
                     item.pdf_path,
                     write_images=True,
-                    images_dir=figures_dir,
+                    images_dir=image_dir,
                     ocr_language=self.config.ocr_language,
                     vision_api=self._vision_api,
                 )
                 doc_extractions[item.item_key] = (item, extraction)
+                image_dirs[item.item_key] = image_dir
             except Exception as e:
+                discard_image_dir(image_dir)
                 logger.error(f"Failed to extract {item.item_key}: {type(e).__name__}: {e}")
                 results.append(IndexResult(
                     item.item_key, item.title, "failed",
@@ -383,10 +399,9 @@ class Indexer:
         for idx, (item_key, (item, extraction)) in enumerate(doc_extractions.items(), 1):
             t0 = time.perf_counter()
             try:
-                if item_key in pending_delete:
-                    n_chunks, n_tables, reason, extraction_stats, quality_grade = self._replace_document(item, extraction)
-                else:
-                    n_chunks, n_tables, reason, extraction_stats, quality_grade = self._index_extraction(item, extraction)
+                n_chunks, n_tables, reason, extraction_stats, quality_grade = self._store_extraction(
+                    item, extraction, image_dirs[item_key], replace=item_key in pending_delete
+                )
 
                 # Aggregate extraction stats
                 for key in ["total_pages", "text_pages", "ocr_pages", "empty_pages"]:
@@ -440,6 +455,7 @@ class Indexer:
             "skipped": sum(1 for r in results if r.status == "skipped"),
             "already_indexed": len(indexed_ids),
             "metadata_updated": metadata_updated,
+            "removed": len(removed),
             "quality_distribution": quality_distribution,
             "extraction_stats": aggregated_extraction_stats,
         }
@@ -456,29 +472,96 @@ class Indexer:
 
         return {"results": results, "message": message, **counts}
 
-    def _extract_single(self, item: ZoteroItem):
+    def _remove_unlisted_papers(self, listed: set[str], empty_docs: dict[str, str]) -> set[str]:
+        """Remove every paper from the index except the listed ones, with their images.
+
+        Parameters
+        ----------
+        listed : set of str
+            Zotero item keys of the papers to keep.
+        empty_docs : dict of str to str
+            Record of the papers without text, updated in place.
+
+        Returns
+        -------
+        set of str
+            Keys of the papers removed from the index.
+        """
+        for item_key in empty_docs.keys() - listed:
+            del empty_docs[item_key]
+        removed = self.store.get_indexed_doc_ids() - listed
+        for item_key in sorted(removed):
+            self.store.delete_document(item_key)
+            delete_paper_images(self._figures_root, item_key)
+            logger.info(f"Removed {item_key}: not in Zotero")
+        return removed
+
+    @property
+    def _figures_root(self) -> Path:
+        """Return the folder for the figure images of all papers."""
+        return figures_root(self.config.chroma_db_path)
+
+    def _store_extraction(
+        self, item: ZoteroItem, extraction, image_dir: Path, *, replace: bool
+    ) -> tuple[int, int, str, dict, str]:
+        """Store an extraction, then delete the paper's other images.
+
+        Parameters
+        ----------
+        item : ZoteroItem
+            Paper to store.
+        extraction : DocumentExtraction
+            Extraction with its vision work resolved.
+        image_dir : Path
+            Folder of the images saved by this extraction.
+        replace : bool
+            True if the paper is already in the index.
+
+        Returns
+        -------
+        tuple
+            Result of ``_index_extraction``.
+        """
+        store = self._replace_document if replace else self._index_extraction
+        try:
+            result = store(item, extraction)
+        except Exception:
+            discard_image_dir(image_dir)
+            raise
+        keep_only_image_dir(image_dir)
+        if result[0] == 0:
+            # Delete these images too because we store no figures for a paper without chunks.
+            discard_image_dir(image_dir)
+        return result
+
+    def _extract_single(self, item: ZoteroItem, image_dir: Path):
         """Extract one document with its vision work resolved (index_all batches vision instead)."""
         if item.pdf_path is None or not item.pdf_path.exists():
             raise FileNotFoundError(f"PDF not found for {item.item_key}")
 
-        figures_dir = self.config.chroma_db_path.parent / "figures"
-        extraction = extract_document(
-            item.pdf_path,
-            write_images=True,
-            images_dir=figures_dir,
-            ocr_language=self.config.ocr_language,
-            vision_api=self._vision_api,
-        )
+        try:
+            extraction = extract_document(
+                item.pdf_path,
+                write_images=True,
+                images_dir=image_dir,
+                ocr_language=self.config.ocr_language,
+                vision_api=self._vision_api,
+            )
 
-        if extraction.pending_vision is not None and self._vision_api:
-            from .pdf_processor import resolve_pending_vision
-            resolve_pending_vision({item.item_key: extraction}, self._vision_api)
+            if extraction.pending_vision is not None and self._vision_api:
+                from .pdf_processor import resolve_pending_vision
+                resolve_pending_vision({item.item_key: extraction}, self._vision_api)
+        except Exception:
+            discard_image_dir(image_dir)
+            raise
 
         return extraction
 
     def _index_document_detailed(self, item: ZoteroItem) -> tuple[int, int, str, dict, str]:
         """Extract and index a single document."""
-        return self._index_extraction(item, self._extract_single(item))
+        image_dir = new_image_dir(self._figures_root, item.item_key)
+        extraction = self._extract_single(item, image_dir)
+        return self._store_extraction(item, extraction, image_dir, replace=False)
 
     def _index_extraction(self, item: ZoteroItem, extraction) -> tuple[int, int, str, dict, str]:
         """
@@ -595,8 +678,11 @@ class Indexer:
         if not item:
             return 0
         self._keep_indexed_pdf(item)
-        extraction = self._extract_single(item)
-        n_chunks, _n_tables, _reason, _stats, _quality = self._replace_document(item, extraction)
+        image_dir = new_image_dir(self._figures_root, item.item_key)
+        extraction = self._extract_single(item, image_dir)
+        n_chunks, _n_tables, _reason, _stats, _quality = self._store_extraction(
+            item, extraction, image_dir, replace=True
+        )
         return n_chunks
 
     def get_stats(self) -> dict:

@@ -78,6 +78,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  Indexed:         {result['indexed']}")
     print(f"  Already indexed: {result['already_indexed']}")
     print(f"  Details updated: {result['metadata_updated']}")
+    print(f"  Removed:         {result['removed']}")
     print(f"  Skipped (empty): {result['skipped']}")
     print(f"  Failed:          {result['failed']}")
     print(f"  Empty:           {result['empty']}")
