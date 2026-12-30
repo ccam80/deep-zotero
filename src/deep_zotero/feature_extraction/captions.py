@@ -14,7 +14,8 @@ if TYPE_CHECKING:
 # Caption number group — shared across all caption patterns
 # ---------------------------------------------------------------------------
 
-_NUM_GROUP = r"(\d+|[IVXLCDM]+|[A-Z]\.\d+|S\d+)"
+# Match roman numerals after a letter ("AII.3") in capitals only, so that we skip words.
+_NUM_GROUP = r"((?-i:[A-Z][IVXLCDM]+)(?:\.\d+)?|\d+|[IVXLCDM]+|[A-Z]\.\d+|S\d+)"
 
 # ---------------------------------------------------------------------------
 # Figure caption patterns
@@ -53,6 +54,9 @@ _TABLE_LABEL_ONLY_RE = re.compile(
     rf"^(?:\*\*)?(?:Table|Tab\.?)\s+{_NUM_GROUP}\s*$",
     re.IGNORECASE,
 )
+
+# Match a table label whose number is missing from the text layer of a scan.
+_TABLE_BARE_LABEL_RE = re.compile(r"^(?:TABLE|Table)$")
 
 # ---------------------------------------------------------------------------
 # Supplementary prefix (stripped before caption matching)
@@ -153,7 +157,7 @@ class DetectedCaption:
     bbox: tuple[float, float, float, float]
     y_center: float
     caption_type: str  # "table" or "figure"
-    number: str | None  # parsed caption number ("1", "A.1", "S2", "IV", or None)
+    number: str | None  # parsed caption number ("1", "A.1", "S2", "IV", "AII.3", or None)
 
 
 def _parse_caption_number(text: str) -> str | None:
@@ -221,6 +225,33 @@ def _scan_lines_for_caption(
                 return _text_from_line_onward(block, line_idx)
 
     return None
+
+
+def _is_alone_on_row(block: dict, blocks: list[dict]) -> bool:
+    """Return True if a block is the only horizontal text on its row.
+
+    Parameters
+    ----------
+    block : dict
+        Text block to test, from ``page.get_text("dict")``.
+    blocks : list of dict
+        All the blocks on the page.
+
+    Returns
+    -------
+    bool
+        True if you find no other text on the row.
+    """
+    top, bottom = block["bbox"][1], block["bbox"][3]
+    middle = (top + bottom) / 2
+    for other in blocks:
+        if other is block or other.get("type") != 0:
+            continue
+        for line in other.get("lines", []):
+            is_horizontal = abs(line.get("dir", (1, 0))[1]) < 0.1
+            if is_horizontal and line["bbox"][1] < middle < line["bbox"][3]:
+                return False
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -291,6 +322,14 @@ def find_all_captions(
                     or _block_is_bold(block)
                 ):
                     matched = True
+
+            if (
+                not matched
+                and caption_type == "table"
+                and _TABLE_BARE_LABEL_RE.match(block_text)
+                and _is_alone_on_row(block, text_dict["blocks"])
+            ):
+                matched = True
 
             if not matched:
                 scanned = _scan_lines_for_caption(block, prefix_re, relaxed_re, label_only_re)

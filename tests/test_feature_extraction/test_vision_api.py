@@ -488,7 +488,10 @@ class TestCostAttribution:
         usage = MagicMock(input_tokens=10, output_tokens=20,
                           cache_creation_input_tokens=0, cache_read_input_tokens=0)
         message = MagicMock(usage=usage)
-        message.content = [MagicMock(text=_valid_json_response())]
+        message.content = [
+            MagicMock(type="thinking", text="not the answer"),
+            MagicMock(type="text", text=_valid_json_response()),
+        ]
         result = MagicMock(custom_id=cid)
         result.result = MagicMock(type="succeeded", message=message)
 

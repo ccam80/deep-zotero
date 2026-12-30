@@ -116,7 +116,7 @@ class Config:
             openalex_email=data.get("openalex_email") or os.environ.get("OPENALEX_EMAIL"),
             # Vision extraction settings
             vision_enabled=data.get("vision_enabled", True),
-            vision_model=data.get("vision_model", "claude-haiku-4-5-20251001"),
+            vision_model=data.get("vision_model", "claude-haiku-5-5"),
             anthropic_api_key=data.get("anthropic_api_key") or os.environ.get("ANTHROPIC_API_KEY"),
         )
 

@@ -5,7 +5,7 @@ Semantic search over a Zotero library. PDFs are extracted (text, tables, figures
 ## What it extracts
 
 - **Text** — section-aware chunks with overlap, classified by document section (abstract, methods, results, etc.)
-- **Tables** — vision-based extraction via Claude Haiku 4.5. Each table is rendered to PNG and transcribed to structured markdown (headers, rows, footnotes). Table extraction is vision-only: with vision disabled, or without an Anthropic key, no tables are extracted.
+- **Tables** — vision-based extraction via Claude Haiku 5.5. Each table is rendered to an image and transcribed to structured markdown (headers, rows, footnotes). Table extraction is vision-only: with vision disabled, or without an Anthropic key, no tables are extracted. In the page text you find an extracted table's caption instead of its cells. Install Tesseract to extract tables printed sideways on scanned pages.
 - **Figures** — detected with captions, extracted as PNGs, searchable by caption text.
 
 ## Requirements
@@ -58,7 +58,7 @@ A config file takes precedence over the environment wherever both supply a setti
 Get a key at [aistudio.google.com/app/apikey](https://aistudio.google.com/app/apikey). Set it as `gemini_api_key` in config or `GEMINI_API_KEY` env var. If you don't want to use Gemini, set `"embedding_provider": "local"` to use ChromaDB's built-in all-MiniLM-L6-v2 model (no API key needed, lower quality).
 
 **Anthropic (required for vision table extraction):**
-Get a key at [console.anthropic.com](https://console.anthropic.com/). Set it as `anthropic_api_key` in config or `ANTHROPIC_API_KEY` env var. Table extraction is vision-only — without this key, text and figures are still indexed but **no tables are extracted**. Vision extraction uses the Anthropic Batch API with Claude Haiku 4.5 — cost is roughly $0.016 per table, with prompt caching reducing cost on large batches.
+Get a key at [console.anthropic.com](https://console.anthropic.com/). Set it as `anthropic_api_key` in config or `ANTHROPIC_API_KEY` env var. Table extraction is vision-only — without this key, text and figures are still indexed but **no tables are extracted**. Vision extraction uses the Anthropic Batch API with Claude Haiku 5.5 — cost is less than $0.01 per table, with prompt caching reducing cost on large batches.
 
 To disable vision extraction entirely:
 
@@ -145,7 +145,7 @@ For scanned-page OCR, `TESSDATA_PREFIX` (see [Requirements](#requirements)) must
 | Field | Default | Description |
 |---|---|---|
 | `vision_enabled` | `true` | Enable vision table extraction during indexing |
-| `vision_model` | `"claude-haiku-4-5-20251001"` | Anthropic model for table transcription |
+| `vision_model` | `"claude-haiku-5-5"` | Anthropic model for table transcription |
 | `anthropic_api_key` | `null` | Falls back to `ANTHROPIC_API_KEY` env var |
 
 ### Reranking

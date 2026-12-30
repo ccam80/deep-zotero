@@ -92,6 +92,20 @@ class TestCaptionRegex:
         assert _TABLE_CAPTION_RE_RELAXED.match("Table IV Results summary")
         assert _parse_caption_number("Table IV Results summary") == "IV"
 
+    @pytest.mark.parametrize(("text", "number"), [
+        ("TABLE AII.3", "AII.3"),
+        ("Table BIV.12. Results", "BIV.12"),
+        ("TABLE AII.", "AII"),
+    ])
+    def test_appendix_roman_number(self, text, number) -> None:
+        """Check that a letter and a roman numeral form a caption number."""
+        assert _TABLE_CAPTION_RE.match(text) or _TABLE_LABEL_ONLY_RE.match(text)
+        assert _parse_caption_number(text) == number
+
+    def test_word_is_not_a_roman_number(self) -> None:
+        """Check that a word made of a letter and roman digits is not a number."""
+        assert not _TABLE_CAPTION_RE.match("Table will: a sentence")
+
 
 # ---------------------------------------------------------------------------
 # TestFontHelpers
@@ -352,6 +366,29 @@ class TestIsInReferences:
             PageExtraction(page_num=2, markdown="ref text", char_start=1200),
         ]
         assert is_in_references(1, sections, pages) is False
+
+
+class TestBareTableLabel:
+    @staticmethod
+    def _find(*texts_and_boxes):
+        page = MagicMock()
+        blocks = [_make_block(text, bbox) for text, bbox in texts_and_boxes]
+        for block in blocks:
+            block["lines"][0]["bbox"] = block["bbox"]
+        page.get_text.return_value = {"blocks": blocks}
+        return find_all_captions(page)
+
+    def test_label_on_its_own_row_is_a_caption(self) -> None:
+        """Check that a label without a number is a caption when it is alone on its row."""
+        [caption] = self._find(
+            ("TABLE", (200, 100, 240, 112)), ("Summary of the results", (80, 116, 400, 128)))
+        assert caption.caption_type == "table"
+        assert caption.number is None
+
+    def test_column_heading_is_not_a_caption(self) -> None:
+        """Check that the word is not a caption when it is on a row with other text."""
+        assert not self._find(
+            ("Table", (100, 100, 140, 112)), ("Rows", (200, 100, 240, 112)))
 
 
 class TestCanonicalImports:

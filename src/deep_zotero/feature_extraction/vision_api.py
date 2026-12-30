@@ -45,6 +45,8 @@ class TableVisionSpec:
     raw_text: str
     caption: str | None = None
     garbled: bool = False
+    rotation: int = 0  # clockwise degrees by which to turn the crop, a multiple of 90
+    from_ocr: bool = False
 
 
 @dataclass
@@ -67,19 +69,24 @@ class CostEntry:
 # Pricing (dollars per million tokens)
 # ---------------------------------------------------------------------------
 
+DEFAULT_MODEL = "claude-haiku-5-5"
+
+_HAIKU_4_5_PRICES = {"input": 1.00, "output": 5.00, "cache_write": 1.25, "cache_read": 0.10}
 _PRICING: dict[str, dict[str, float]] = {
-    "claude-haiku-4-5-20251001": {
-        "input": 1.00,
-        "output": 5.00,
-        "cache_write": 1.25,
-        "cache_read": 0.10,
+    "claude-haiku-5-5": {
+        "input": 0.10, "output": 0.50, "cache_write": 0.125, "cache_read": 0.01,
     },
+    "claude-haiku-4-5": _HAIKU_4_5_PRICES,
+    "claude-haiku-4-5-20251001": _HAIKU_4_5_PRICES,
 }
+
+# Leave room for thinking because Anthropic counts it towards this limit.
+_MAX_TOKENS = 64000
 
 
 def _compute_cost(usage: object, model: str) -> float:
     """Compute USD cost from an API response's usage object."""
-    prices = _PRICING.get(model, _PRICING["claude-haiku-4-5-20251001"])
+    prices = _PRICING.get(model, _PRICING[DEFAULT_MODEL])
     input_t = getattr(usage, "input_tokens", 0) or 0
     output_t = getattr(usage, "output_tokens", 0) or 0
     cache_w = getattr(usage, "cache_creation_input_tokens", 0) or 0
@@ -146,7 +153,7 @@ class VisionAPI:
     api_key:
         Anthropic API key.
     model:
-        Model ID (default: claude-haiku-4-5-20251001).
+        Model ID.
     cost_log_path:
         Path to persistent JSON cost log file.
     cache:
@@ -156,7 +163,7 @@ class VisionAPI:
     def __init__(
         self,
         api_key: str,
-        model: str = "claude-haiku-4-5-20251001",
+        model: str = DEFAULT_MODEL,
         cost_log_path: Path | str = Path("vision_api_costs.json"),
         cache: bool = True,
     ) -> None:
@@ -239,10 +246,18 @@ class VisionAPI:
                 )
                 continue
             try:
-                text = result.result.message.content[0].text
-                results[cid] = text
+                message = result.result.message
+                # Select by type because we can receive thinking before the answer.
+                text = next((b.text for b in message.content if b.type == "text"), None)
+                if text is None:
+                    logger.error(
+                        "Batch result %s has no text (stop_reason=%s)",
+                        cid, message.stop_reason,
+                    )
+                else:
+                    results[cid] = text
 
-                usage = result.result.message.usage
+                usage = message.usage
                 # rsplit: table_ids themselves contain "__" (doc_key__p3_t0), so
                 # split() would attribute the cost to the doc key alone.
                 table_id, _, role = cid.rpartition("__")
@@ -340,7 +355,7 @@ class VisionAPI:
         doc = pymupdf.open(str(spec.pdf_path))
         try:
             page = doc[spec.page_num - 1]
-            strips = render_table_region(page, spec.bbox)
+            strips = render_table_region(page, spec.bbox, rotation=spec.rotation)
             return [
                 (base64.b64encode(png_bytes).decode("ascii"), media_type)
                 for png_bytes, media_type in strips
@@ -367,7 +382,7 @@ class VisionAPI:
             Batch request dict with custom_id, params (model, max_tokens,
             system, messages).
         """
-        ctx = build_common_ctx(spec.raw_text, spec.caption, spec.garbled)
+        ctx = build_common_ctx(spec.raw_text, spec.caption, spec.garbled, spec.from_ocr)
 
         user_content: list[dict] = [{"type": "text", "text": ctx}]
         for b64, media_type in images:
@@ -390,7 +405,7 @@ class VisionAPI:
             "custom_id": build_custom_id(spec.table_id, "transcriber"),
             "params": {
                 "model": self._model,
-                "max_tokens": 4096,
+                "max_tokens": _MAX_TOKENS,
                 "system": system_blocks,
                 "messages": [{"role": "user", "content": user_content}],
             },

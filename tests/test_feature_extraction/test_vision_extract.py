@@ -17,6 +17,9 @@ from deep_zotero.feature_extraction.vision_extract import (
     AgentResponse,
     _split_into_strips,
     compute_all_crops,
+    _IMAGE_PATCH,
+    _MAX_IMAGE_EDGE,
+    _MAX_IMAGE_TOKENS,
     compute_recrop_bbox,
     parse_agent_response,
     render_table_region,
@@ -146,7 +149,6 @@ class TestRenderTableRegion:
     def test_multi_strip_tall_crop(self):
         page = _make_real_page()
         # Full A4 page: 595×842pt. height > width.
-        # effective_dpi = 1568 / (842/72) = 1568 / 11.694 ≈ 134 < 200
         bbox = (0.0, 0.0, 595.0, 842.0)
         result = render_table_region(page, bbox)
         assert len(result) >= 2
@@ -157,16 +159,25 @@ class TestRenderTableRegion:
     def test_custom_strip_threshold(self):
         page = _make_real_page()
         # Crop 595×700pt.
-        # effective_dpi = 1568 / (700/72) = 1568 / 9.722 ≈ 161
         bbox = (0.0, 0.0, 595.0, 700.0)
 
-        # With threshold=250: 161 < 250 → multi-strip
+        # Pass a high threshold to split the crop
         result_multi = render_table_region(page, bbox, strip_dpi_threshold=250)
         assert len(result_multi) >= 2
 
-        # With threshold=150: 161 > 150 → single image
+        # Pass a low threshold to keep the crop whole
         result_single = render_table_region(page, bbox, strip_dpi_threshold=150)
         assert len(result_single) == 1
+
+
+    @pytest.mark.parametrize("size", [(595, 842), (560, 313), (486, 506), (486, 80)])
+    def test_claude_does_not_shrink_the_images(self, size):
+        """Check that every image is within the size limits of the vision API."""
+        for png, _ in render_table_region(_make_real_page(), (0.0, 0.0, *size)):
+            image = pymupdf.Pixmap(png)
+            columns, rows = -(-image.width // _IMAGE_PATCH), -(-image.height // _IMAGE_PATCH)
+            assert max(columns, rows) * _IMAGE_PATCH <= _MAX_IMAGE_EDGE
+            assert columns * rows <= _MAX_IMAGE_TOKENS
 
 
 class TestSplitIntoStrips:
