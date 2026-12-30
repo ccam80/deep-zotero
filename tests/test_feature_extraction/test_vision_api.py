@@ -295,8 +295,8 @@ class TestReadPages:
         n_messages = [len(requests[0]["params"]["messages"]) for requests in later_rounds]
         assert n_messages == list(range(3, 3 + 2 * len(later_rounds), 2))
         assert len(later_rounds) < 9
-        last = later_rounds[-1][0]["params"]["messages"][-1]["content"][-1]["text"]
-        assert "last turn" in last
+        notices = [m["content"][-1]["text"] for m in later_rounds[-1][0]["params"]["messages"][2::2]]
+        assert ["last turn" in notice for notice in notices] == [False] * (len(notices) - 1) + [True]
 
     def test_earlier_answer_is_kept_if_a_later_turn_fails(self, specs):
         read, _ = self._ask(specs[:1], self._answer(pages=[2]), None)

@@ -29,7 +29,7 @@ Requires [uv](https://docs.astral.sh/uv/) on `PATH`. The repo is its own marketp
 
 The server launches through `uvx`, which fetches the pinned `deep-zotero` wheel from PyPI and caches it.
 
-In the environment Claude Code starts from, set `DEEP_ZOTERO_DATA_DIR` (the Zotero data directory holding `zotero.sqlite` and `storage/`), `DEEP_ZOTERO_CHROMA_PATH` (where the index lives), `GEMINI_API_KEY` (embeddings) and `ANTHROPIC_API_KEY` (vision table extraction during indexing).
+In the environment Claude Code starts from, set `DEEP_ZOTERO_DATA_DIR` (the Zotero data directory holding `zotero.sqlite` and `storage/`), `DEEP_ZOTERO_CHROMA_PATH` (where the index lives), `GEMINI_API_KEY` (embeddings) and `ANTHROPIC_API_KEY` (figures and tables during indexing).
 
 Index the library once before searching: `deep-zotero-index -v`.
 

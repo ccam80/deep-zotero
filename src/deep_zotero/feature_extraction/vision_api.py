@@ -406,11 +406,11 @@ class VisionAPI:
                         },
                     ]
                     messages = [{"role": "user", "content": content}]
-                    for answer in answers:
+                    for turn, answer in enumerate(answers, 2):
                         messages += [
                             {"role": "assistant", "content": answer.raw_text},
                             {"role": "user", "content": self._build_extra_images(
-                                doc, spec, answer, is_last=len(answers) + 1 == _MAX_TURNS,
+                                doc, spec, answer, is_last=turn == _MAX_TURNS,
                             )},
                         ]
                 except Exception as exc:
