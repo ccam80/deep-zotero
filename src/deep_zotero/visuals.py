@@ -509,6 +509,13 @@ def _drop_repeated_tables(
     return kept
 
 
+def _header_key(headers: list[str]) -> tuple[str, ...]:
+    """Return the words of the column headers, for comparing two tables."""
+    # Drop punctuation because the model can write the same apostrophe in different ways.
+    words = (" ".join(re.findall(r"\w+", header.lower())) for header in headers)
+    return tuple(w for w in words if w)
+
+
 def _assign_continuation_captions(tables: list[ExtractedTable]) -> None:
     """Give each continued table without a caption the caption of its first part, in place.
 
@@ -526,7 +533,7 @@ def _assign_continuation_captions(tables: list[ExtractedTable]) -> None:
         if not t.headers or len(t.headers) < 2:
             continue
 
-        t_key = tuple(h.strip().lower() for h in t.headers if h.strip())
+        t_key = _header_key(t.headers)
         if not t_key:
             continue
 
@@ -539,8 +546,7 @@ def _assign_continuation_captions(tables: list[ExtractedTable]) -> None:
             if abs(other.page_num - t.page_num) > 2:
                 continue
 
-            o_key = tuple(h.strip().lower() for h in other.headers if h.strip())
-            if t_key == o_key:
+            if t_key == _header_key(other.headers):
                 t.caption = f"{other.caption} (continued)"
                 logger.debug(
                     "Assigned continuation caption on page %d from page %d: '%s'",

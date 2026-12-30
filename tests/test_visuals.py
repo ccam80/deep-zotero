@@ -180,7 +180,11 @@ class TestTables:
         assert table.caption == "Table 1. Results"
 
     def test_continued_table_takes_the_caption_of_the_first_part(self, pdf: Path):
-        api = FakeAPI([[_table()], [_table("")]], [[_response("Table 1. Results"), _response()]])
+        parts = [
+            _response("Table 1. Results", headers=["Study\u2019s year", "N"]),
+            _response(headers=["Study's year", "N"]),
+        ]
+        api = FakeAPI([[_table()], [_table("")]], [parts])
 
         first, second = _extract(pdf, api).tables
         assert second.caption.startswith(first.caption)
