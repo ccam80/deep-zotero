@@ -96,7 +96,7 @@ class ExtractedFigure:
     image_path: Path | None = None  # Path to saved PNG
     number: str = ""  # As printed in the caption, such as "4", "II" or "A1"
     reference_context: str | None = None
-    reference_chunk: int = -1  # Index of the text chunk that refers to it, or -1
+    reference_chunk: int = -1  # Index of the text chunk in which it is mentioned, or -1
 
     def to_searchable_text(self) -> str:
         """Return text for embedding."""
@@ -196,7 +196,7 @@ class ExtractedTable:
     number: str = ""                           # As printed in the caption, such as "4", "II" or "A1"
     continues_previous: bool = False           # True if it continues a table from the previous page
     reference_context: str | None = None
-    reference_chunk: int = -1                  # Index of the text chunk that refers to it, or -1
+    reference_chunk: int = -1                  # Index of the text chunk in which it is mentioned, or -1
     artifact_type: str | None = None           # None=real data, else layout artifact tag
     extraction_strategy: str = ""               # which multi-strategy winner produced cell text
 

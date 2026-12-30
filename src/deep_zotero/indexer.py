@@ -623,7 +623,7 @@ class Indexer:
         tables: list[ExtractedTable],
         figures: list[ExtractedFigure],
     ) -> None:
-        """Store tables and figures, each with the text that first refers to it.
+        """Store tables and figures, each with the text in which it is first mentioned.
 
         Parameters
         ----------

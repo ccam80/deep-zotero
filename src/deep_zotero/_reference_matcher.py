@@ -1,4 +1,4 @@
-"""Link tables and figures to the text that refers to them."""
+"""Link tables and figures to the text in which they are mentioned."""
 from __future__ import annotations
 
 import re
@@ -18,8 +18,8 @@ def link_references(
 ) -> None:
     """Set the reference chunk and context of each table and figure, in place.
 
-    Use the first chunk that mentions the number of the table or figure. If there is
-    none, use the first chunk of its page.
+    Use the first chunk in which you can find the number of the table or figure, or the
+    first chunk of its page if there is none.
 
     Parameters
     ----------

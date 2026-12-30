@@ -691,7 +691,7 @@ def run_stress_test():
             # Store text chunks
             store.add_chunks(item.item_key, doc_meta, chunks)
 
-            # Link tables and figures to the text that refers to them
+            # Link tables and figures to the text in which they are mentioned
             link_references(extraction.full_markdown, chunks, extraction.tables, extraction.figures)
 
             # Store tables

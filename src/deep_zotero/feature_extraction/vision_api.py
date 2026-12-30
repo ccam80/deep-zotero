@@ -380,7 +380,7 @@ class VisionAPI:
         points_per_pixel : dict of str to float
             Dictionary to which to add the scale of each page's image, by page ID.
         answers : dict of str to PageAnswer, optional
-            First answers by page ID, if you are sending the images that they ask for.
+            First answers by page ID. Pass them to send the images that the model asked for.
 
         Yields
         ------
@@ -433,7 +433,7 @@ class VisionAPI:
     def _build_extra_images(
         doc: pymupdf.Document, spec: PageSpec, answer: PageAnswer, points_per_pixel: float
     ) -> list[dict]:
-        """Return the images that the model asked for, each after a line that describes it."""
+        """Return the images that the model asked for, each after a line of description."""
         content: list[dict] = []
 
         def add(text: str, image: pymupdf.Pixmap) -> None:
