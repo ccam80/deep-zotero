@@ -848,7 +848,8 @@ def index_library(
     Extracts text, tables, and figures from PDFs, chunks them, and stores
     embeddings in ChromaDB. Incrementally indexes only new/changed documents
     unless force_reindex is True. Updates citation keys, titles and tags for
-    the other selected documents.
+    the other selected documents. Without item_key or title_pattern, removes the
+    documents that are not in Zotero.
 
     To index papers you have just added to Zotero, pass their keys as item_key.
     Pass a few keys per call, because you may wait 30 seconds or more per paper.
@@ -913,6 +914,7 @@ def index_library(
         "skipped": result["skipped"],
         "already_indexed": result["already_indexed"],
         "metadata_updated": result["metadata_updated"],
+        "removed": result["removed"],
         "quality_distribution": result.get("quality_distribution"),
         "extraction_stats": result.get("extraction_stats"),
     }

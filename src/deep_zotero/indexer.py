@@ -3,27 +3,24 @@ import hashlib
 import json
 import logging
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-import pymupdf
 from tqdm import tqdm
 from .config import Config
 from .index_stats import refresh_index_stats
 from .zotero_client import ZoteroClient
-from .pdf_processor import detect_document_figures, extract_document
-from .feature_extraction.methods.figure_detection import render_figure
+from .pdf_processor import extract_document
 from .chunker import Chunker
 from .embedder import create_embedder
 from .vector_store import VectorStore
 from .journal_ranker import JournalRanker
 from .models import ZoteroItem
 from .figure_images import (
+    delete_paper_images,
     discard_image_dir,
     figures_root,
     keep_only_image_dir,
-    match_figures,
     new_image_dir,
-    own_image_path,
 )
 
 logger = logging.getLogger(__name__)
@@ -75,17 +72,6 @@ class IndexResult:
     n_chunks: int = 0
     n_tables: int = 0
     quality_grade: str = ""  # A/B/C/D/F quality grade per document
-
-
-@dataclass
-class FigureRepairResult:
-    """Outcome of repairing the figure images of one paper."""
-    item_key: str
-    title: str
-    status: str          # "repaired", "failed", "no_pdf"
-    reason: str = ""
-    n_repaired: int = 0
-    unmatched: list[str] = field(default_factory=list)  # Captions of figures left without an image
 
 
 class Indexer:
@@ -203,6 +189,8 @@ class Indexer:
         """
         Index all PDFs in Zotero library.
 
+        If you select all items, also remove the papers that are not in Zotero.
+
         Args:
             force_reindex: Delete and re-index matching items
             limit: Maximum number of items to index
@@ -226,8 +214,13 @@ class Indexer:
             return {
                 "results": [], "message": message, "indexed": 0, "failed": 0,
                 "empty": 0, "skipped": 0, "already_indexed": 0,
-                "metadata_updated": 0,
+                "metadata_updated": 0, "removed": 0,
             }
+
+        empty_docs = self._load_empty_docs()
+        removed: set[str] = set()
+        if not item_keys and not title_pattern:
+            removed = self._remove_unlisted_papers({i.item_key for i in items}, empty_docs)
 
         if limit:
             items = items[:limit]
@@ -235,7 +228,6 @@ class Indexer:
 
         # Docs to replace; deleted only once their new extraction is ready to store.
         pending_delete: set[str] = set()
-        empty_docs = self._load_empty_docs()
         if force_reindex:
             existing = self.store.get_indexed_doc_ids()
             item_keys = {i.item_key for i in items}
@@ -463,6 +455,7 @@ class Indexer:
             "skipped": sum(1 for r in results if r.status == "skipped"),
             "already_indexed": len(indexed_ids),
             "metadata_updated": metadata_updated,
+            "removed": len(removed),
             "quality_distribution": quality_distribution,
             "extraction_stats": aggregated_extraction_stats,
         }
@@ -478,6 +471,30 @@ class Indexer:
         )
 
         return {"results": results, "message": message, **counts}
+
+    def _remove_unlisted_papers(self, listed: set[str], empty_docs: dict[str, str]) -> set[str]:
+        """Remove every paper from the index except the listed ones, with their images.
+
+        Parameters
+        ----------
+        listed : set of str
+            Zotero item keys of the papers to keep.
+        empty_docs : dict of str to str
+            Record of the papers without text, updated in place.
+
+        Returns
+        -------
+        set of str
+            Keys of the papers removed from the index.
+        """
+        for item_key in empty_docs.keys() - listed:
+            del empty_docs[item_key]
+        removed = self.store.get_indexed_doc_ids() - listed
+        for item_key in sorted(removed):
+            self.store.delete_document(item_key)
+            delete_paper_images(self._figures_root, item_key)
+            logger.info(f"Removed {item_key}: not in Zotero")
+        return removed
 
     @property
     def _figures_root(self) -> Path:
@@ -667,143 +684,6 @@ class Indexer:
             item, extraction, image_dir, replace=True
         )
         return n_chunks
-
-    # ------------------------------------------------------------------
-    # Figure image repair
-    # ------------------------------------------------------------------
-
-    def repair_figures(
-        self,
-        limit: int | None = None,
-        item_key: str | list[str] | None = None,
-        title_pattern: str | None = None,
-    ) -> list[FigureRepairResult]:
-        """
-        Render figure images again for papers with images outside their own folder.
-
-        Update only the image paths in the index, and leave a path empty if you cannot
-        match the stored figure to a detected one. Call this again to continue after an
-        interruption. Do not index papers at the same time.
-
-        Parameters
-        ----------
-        limit : int, optional
-            Maximum number of papers to repair.
-        item_key : str or list of str, optional
-            Repair only the papers with these Zotero keys.
-        title_pattern : str, optional
-            Repair only the papers whose title matches this regex.
-
-        Returns
-        -------
-        list of FigureRepairResult
-            One result for each paper that needed a repair.
-        """
-        item_keys = [item_key] if isinstance(item_key, str) else item_key
-        items = {
-            i.item_key: i for i in self.zotero.get_all_items_with_pdfs(
-                item_keys=item_keys, title_pattern=title_pattern
-            )
-        }
-        damaged = {}
-        for doc_id, figures in self.store.get_figures().items():
-            if title_pattern and doc_id not in items:
-                continue
-            if item_keys and doc_id not in item_keys:
-                continue
-            if any(
-                meta.get("image_path")
-                and not own_image_path(self._figures_root, doc_id, meta["image_path"])
-                for meta in figures.values()
-            ):
-                damaged[doc_id] = figures
-
-        results = []
-        # Set aside papers without a PDF first so that we do not count them towards the limit.
-        repairable = {}
-        for doc_id, figures in damaged.items():
-            meta = next(iter(figures.values()))
-            path = self._find_indexed_pdf(items.get(doc_id), meta.get("pdf_hash"))
-            if path is None:
-                results.append(FigureRepairResult(
-                    doc_id, meta.get("doc_title", ""), "no_pdf",
-                    reason="the indexed PDF is not in Zotero"))
-            else:
-                repairable[doc_id] = path
-        selected = list(repairable.items())[:limit]
-
-        for doc_id, path in tqdm(selected, desc="Repairing figures"):
-            figures = damaged[doc_id]
-            title = next(iter(figures.values())).get("doc_title", "")
-            try:
-                n_repaired, unmatched = self._repair_document_figures(doc_id, path, figures)
-                results.append(FigureRepairResult(
-                    doc_id, title, "repaired", n_repaired=n_repaired, unmatched=unmatched))
-            except Exception as e:
-                logger.error(f"Failed to repair figures of {doc_id}: {type(e).__name__}: {e}")
-                results.append(FigureRepairResult(
-                    doc_id, title, "failed", reason=f"{type(e).__name__}: {e}"))
-        return results
-
-    def _find_indexed_pdf(self, item: ZoteroItem | None, pdf_hash: str | None) -> Path | None:
-        """Return the item's PDF with the given hash, or None."""
-        if item is None or not pdf_hash:
-            return None
-        for path in [item.pdf_path, *item.other_pdf_paths]:
-            if path and path.exists() and self._pdf_hash(path) == pdf_hash:
-                return path
-        return None
-
-    def _repair_document_figures(
-        self, doc_id: str, pdf_path: Path, figures: dict[str, dict]
-    ) -> tuple[int, list[str]]:
-        """Render one paper's stored figures into its own folder and update their paths.
-
-        Parameters
-        ----------
-        doc_id : str
-            Zotero item key of the paper.
-        pdf_path : Path
-            PDF that was indexed.
-        figures : dict of str to dict
-            Metadata of the stored figures, by chunk ID.
-
-        Returns
-        -------
-        n_repaired : int
-            Number of figures with a new image.
-        unmatched : list of str
-            Captions of the figures left without an image.
-        """
-        by_page: dict[int, list[str]] = {}
-        for chunk_id, meta in figures.items():
-            by_page.setdefault(meta["page_num"], []).append(chunk_id)
-        detected = detect_document_figures(
-            pdf_path, list(by_page), ocr_language=self.config.ocr_language
-        )
-
-        image_dir = new_image_dir(self._figures_root, doc_id)
-        image_paths = dict.fromkeys(figures, "")
-        try:
-            with pymupdf.open(str(pdf_path)) as doc:
-                for page_num, chunk_ids in by_page.items():
-                    matches = match_figures(
-                        [figures[c] for c in chunk_ids],
-                        [f for f in detected if f.page_num == page_num],
-                    )
-                    for i, fig in matches.items():
-                        image = render_figure(
-                            doc, page_num, fig.bbox, image_dir, fig.figure_index
-                        )
-                        if image:
-                            image_paths[chunk_ids[i]] = str(image)
-            self.store.update_image_paths(image_paths)
-        except Exception:
-            discard_image_dir(image_dir)
-            raise
-        keep_only_image_dir(image_dir)
-        unmatched = [figures[c].get("caption", "") for c, path in image_paths.items() if not path]
-        return len(figures) - len(unmatched), unmatched
 
     def get_stats(self) -> dict:
         """Get index statistics."""

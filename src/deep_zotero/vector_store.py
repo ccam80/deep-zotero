@@ -386,31 +386,6 @@ class VectorStore:
         self.collection.update(ids=ids, metadatas=[fields] * len(ids))
         return True
 
-    def get_figures(self) -> dict[str, dict[str, dict]]:
-        """Return the metadata of every figure, by document ID and then by chunk ID."""
-        figures: dict[str, dict[str, dict]] = {}
-        offset = 0
-        while True:
-            page = self.collection.get(
-                where={"chunk_type": {"$eq": "figure"}},
-                include=["metadatas"],
-                limit=METADATA_SCAN_BATCH,
-                offset=offset,
-            )
-            if not page["ids"]:
-                return figures
-            for chunk_id, meta in zip(page["ids"], page["metadatas"], strict=True):
-                figures.setdefault(meta["doc_id"], {})[chunk_id] = meta
-            offset += len(page["ids"])
-
-    def update_image_paths(self, image_paths: dict[str, str]) -> None:
-        """Set the image path of each figure chunk ID, keeping its other metadata and embedding."""
-        if image_paths:
-            self.collection.update(
-                ids=list(image_paths),
-                metadatas=[{"image_path": path} for path in image_paths.values()],
-            )
-
     def snapshot_document(self, doc_id: str) -> dict:
         """Copy a document's chunks, embeddings and metadata so restore_document can put them back."""
         snap: dict = {"ids": [], "documents": [], "embeddings": [], "metadatas": []}

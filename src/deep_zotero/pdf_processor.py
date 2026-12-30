@@ -520,64 +520,6 @@ def _restore_blank_pages(pdf_path: Path, page_chunks: list[dict], kwargs: dict) 
         page_chunks[i] = chunk
 
 
-def _markdown_options(ocr_language: str) -> dict:
-    """Return the pymupdf4llm arguments for extracting a paper in page chunks."""
-    return dict(
-        page_chunks=True,
-        write_images=False,
-        header=False,
-        footer=False,
-        show_progress=False,
-        ocr_language=ocr_language,
-    )
-
-
-def detect_document_figures(
-    pdf_path: Path | str, page_nums: list[int], *, ocr_language: str = "eng"
-) -> list[ExtractedFigure]:
-    """Detect the figures on some pages of a PDF, without saving images.
-
-    Parameters
-    ----------
-    pdf_path : Path or str
-        PDF to search.
-    page_nums : list of int
-        One-based numbers of the pages to search. You can include numbers past the last page.
-    ocr_language : str
-        Tesseract language code.
-
-    Returns
-    -------
-    list of ExtractedFigure
-        Figures with ``figure_index`` as the position on their page, and None as the
-        caption of a figure without one.
-    """
-    with pymupdf.open(str(pdf_path)) as source:
-        pages = sorted({n - 1 for n in page_nums if 1 <= n <= len(source)})
-        if not pages:
-            return []
-        page_chunks = pymupdf4llm.to_markdown(
-            source,
-            pages=pages,
-            ocr_function=_ocr_unless_text_layer(select_ocr_function(), skip=()),
-            **_markdown_options(ocr_language),
-        )
-
-    figures: list[ExtractedFigure] = []
-    # Reopen the PDF because pymupdf4llm may have rotated its pages or added OCR text.
-    with pymupdf.open(str(pdf_path)) as doc:
-        for i, chunk in zip(pages, page_chunks, strict=True):
-            figures.extend(_extract_figures_for_page(
-                doc[i], i + 1, chunk, False, None, doc,
-                all_captions=find_all_captions(doc[i]),
-            ))
-        run_recovery(doc, figures, [], page_chunks)
-    for fig in figures:
-        if fig.caption:
-            fig.caption = _normalize_ligatures(fig.caption)
-    return figures
-
-
 def extract_document(
     pdf_path: Path | str,
     *,
@@ -589,7 +531,14 @@ def extract_document(
     """Extract a PDF document using pymupdf4llm with layout detection."""
     pdf_path = Path(pdf_path)
 
-    kwargs = _markdown_options(ocr_language)
+    kwargs: dict = dict(
+        page_chunks=True,
+        write_images=False,
+        header=False,
+        footer=False,
+        show_progress=False,
+        ocr_language=ocr_language,
+    )
     run_ocr = select_ocr_function()
 
     with pymupdf.open(str(pdf_path)) as source:

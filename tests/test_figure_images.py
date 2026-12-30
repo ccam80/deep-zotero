@@ -1,4 +1,4 @@
-"""Test that you get each paper's own figure images, and that you can repair shared ones."""
+"""Test that you get each paper's own figure images."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -7,9 +7,8 @@ from unittest.mock import MagicMock, patch
 import pymupdf
 import pytest
 
-from deep_zotero import cli
 from deep_zotero.feature_extraction.methods.figure_detection import render_figure
-from deep_zotero.figure_images import match_figures, own_image_path
+from deep_zotero.figure_images import own_image_path
 from deep_zotero.indexer import Indexer
 from deep_zotero.models import (
     Chunk,
@@ -56,10 +55,11 @@ def indexer(mock_config, tmp_path: Path):
     embedder.embed.side_effect = lambda texts, **_: [[0.1] * 8 for _ in texts]
 
     ix = Indexer.__new__(Indexer)
+    ix.items = items
     ix.config = mock_config
     ix.zotero = MagicMock()
     ix.zotero.get_all_items_with_pdfs.side_effect = lambda item_keys=None, title_pattern=None: [
-        i for i in items if not item_keys or i.item_key in item_keys
+        i for i in ix.items if not item_keys or i.item_key in item_keys
     ]
     ix.zotero.get_item.side_effect = lambda key: next(i for i in items if i.item_key == key)
     ix.embedder = embedder
@@ -79,7 +79,9 @@ def indexer(mock_config, tmp_path: Path):
 
 
 def _stored_path(ix: Indexer, key: str) -> str:
-    (meta,) = ix.store.get_figures()[key].values()
+    (meta,) = ix.store.collection.get(
+        where={"$and": [{"doc_id": key}, {"chunk_type": "figure"}]}, include=["metadatas"]
+    )["metadatas"]
     return meta["image_path"]
 
 
@@ -144,6 +146,32 @@ class TestIndexing:
         assert not (indexer._figures_root / "RED").exists()
 
 
+class TestRemoval:
+    def test_full_run_removes_a_paper_that_is_not_in_zotero(self, indexer: Indexer):
+        indexer.index_all()
+        indexer.items[:] = [i for i in indexer.items if i.item_key != "RED"]
+
+        result = indexer.index_all(limit=1)
+
+        assert result["removed"] == 1
+        assert indexer.store.get_indexed_doc_ids() == {"BLUE"}
+        assert not (indexer._figures_root / "RED").exists()
+        assert _shows_own_figure(indexer, "BLUE")
+
+    def test_run_on_selected_papers_removes_nothing(self, indexer: Indexer):
+        indexer.index_all()
+
+        assert indexer.index_all(item_key="RED")["removed"] == 0
+        assert indexer.store.get_indexed_doc_ids() == set(COLORS)
+
+    def test_removed_empty_paper_is_forgotten(self, indexer: Indexer):
+        indexer._save_empty_docs({"GONE": "hash"})
+
+        indexer.index_all()
+
+        assert "GONE" not in indexer._load_empty_docs()
+
+
 class TestOwnImagePath:
     def test_only_an_existing_image_in_the_papers_folder_is_returned(self, tmp_path: Path):
         own, shared = tmp_path / "RED" / "run" / "a.png", tmp_path / "a.png"
@@ -156,132 +184,3 @@ class TestOwnImagePath:
         assert own_image_path(tmp_path, "RED", str(shared)) == ""
         assert own_image_path(tmp_path, "RED", str(own.with_name("missing.png"))) == ""
         assert own_image_path(tmp_path, "RED", "") == ""
-
-
-class TestMatchFigures:
-    @staticmethod
-    def _stored(*captions: str) -> list[dict]:
-        return [
-            {"caption": c, "image_path": rf"C:\figures\fig_p001_{i:02d}.png"}
-            for i, c in enumerate(captions)
-        ]
-
-    def test_identical_captions_match_by_position(self):
-        detected = [_figure("Fig. 1. Same", 0), _figure("Fig. 1. Same", 1)]
-
-        matches = match_figures(self._stored("Fig. 1. Same", "Fig. 1. Same"), detected)
-
-        assert matches == {0: detected[0], 1: detected[1]}
-
-    def test_changed_caption_text_matches_by_number_and_position(self):
-        fig = _figure("Fig. 2. Text and more")
-
-        assert match_figures(self._stored("Fig. 2. Text"), [fig]) == {0: fig}
-
-    def test_unique_caption_matches_in_a_new_position(self):
-        detected = [_figure(None, 0), _figure("Fig. 2.  Text", 1)]
-
-        assert match_figures(self._stored("Fig. 2. Text"), detected) == {0: detected[1]}
-
-    def test_uncertain_figures_are_left_out(self):
-        # Reject a figure if we find its number only in a new position.
-        detected = [_figure("Fig. 4. Other", 0), _figure("Fig. 5. Longer text", 1)]
-        assert match_figures(self._stored("Fig. 5. Text"), detected) == {}
-
-        # Reject a caption that we stored twice because we cannot tell which figure we found.
-        assert match_figures(self._stored("Same", "Same"), [_figure("Same", 7)]) == {}
-
-
-class TestRepair:
-    @pytest.fixture
-    def damaged(self, indexer: Indexer) -> Indexer:
-        """Return an indexer with the same stored image path for both papers."""
-        indexer.index_all()
-        shared = indexer._figures_root / "fig_p001_00.png"
-        shared.write_bytes(Path(_stored_path(indexer, "BLUE")).read_bytes())
-        for figures in indexer.store.get_figures().values():
-            indexer.store.update_image_paths({chunk_id: str(shared) for chunk_id in figures})
-        indexer.embedder.embed.reset_mock()
-        return indexer
-
-    @pytest.fixture
-    def detect(self):
-        with patch(
-            "deep_zotero.indexer.detect_document_figures",
-            side_effect=lambda *_a, **_k: [_figure("Figure 1. A square.")],
-        ) as mock:
-            yield mock
-
-    def test_each_paper_gets_its_own_image_without_new_embeddings(self, damaged, detect):
-        before = damaged.store.get_figures()
-
-        results = damaged.repair_figures()
-
-        assert {r.status for r in results} == {"repaired"}
-        assert all(_shows_own_figure(damaged, key) for key in COLORS)
-        damaged.embedder.embed.assert_not_called()
-        for key, figures in damaged.store.get_figures().items():
-            for chunk_id, meta in figures.items():
-                old = before[key][chunk_id]
-                assert {**meta, "image_path": ""} == {**old, "image_path": ""}
-
-    def test_repair_continues_with_the_remaining_papers(self, damaged, detect):
-        first = damaged.repair_figures(limit=1)
-        second = damaged.repair_figures()
-
-        assert {r.item_key for r in first + second} == set(COLORS)
-        assert len(first) == len(second) == 1
-        assert damaged.repair_figures() == []
-
-    def test_only_selected_papers_are_repaired(self, damaged, detect):
-        assert [r.item_key for r in damaged.repair_figures(item_key="RED")] == ["RED"]
-
-    def test_unmatched_figure_loses_its_image(self, damaged, detect):
-        detect.side_effect = lambda *_a, **_k: []
-
-        results = damaged.repair_figures(item_key="RED")
-
-        assert results[0].unmatched == ["Figure 1. A square."]
-        assert _stored_path(damaged, "RED") == ""
-
-    def test_changed_pdf_is_not_used(self, damaged, detect):
-        damaged.zotero.get_item("RED").pdf_path.write_bytes(b"another file")
-
-        status = {r.item_key: r.status for r in damaged.repair_figures()}
-
-        assert status == {"RED": "no_pdf", "BLUE": "repaired"}
-
-    def test_failure_leaves_the_record_for_the_next_run(self, damaged, detect):
-        before = _stored_path(damaged, "RED")
-        with patch.object(damaged.store, "update_image_paths", side_effect=RuntimeError("locked")):
-            (result,) = damaged.repair_figures(item_key="RED")
-
-        assert result.status == "failed"
-        assert _stored_path(damaged, "RED") == before
-
-    def test_command_repairs_instead_of_indexing(self, damaged, detect, mock_config, capsys):
-        with (
-            patch.object(cli.Config, "load", return_value=mock_config),
-            patch.object(type(mock_config), "validate", return_value=[]),
-            patch.object(cli, "Indexer", return_value=damaged),
-            patch.object(damaged, "index_all") as index_all,
-        ):
-            assert cli.main(["--repair-figures"]) == 0
-
-        index_all.assert_not_called()
-        assert all(_shows_own_figure(damaged, key) for key in COLORS)
-        assert "Papers repaired" in capsys.readouterr().out
-
-
-def test_detection_alone_finds_the_figures_of_a_full_extraction(extracted_papers, real_papers_dir):
-    from deep_zotero.pdf_processor import detect_document_figures
-
-    figures = extracted_papers["noname1.pdf"].figures
-    assert figures
-
-    detected = detect_document_figures(
-        real_papers_dir / "noname1.pdf", [f.page_num for f in figures]
-    )
-
-    found = {(f.page_num, f.caption, f.bbox) for f in detected}
-    assert {(f.page_num, f.caption, f.bbox) for f in figures} <= found

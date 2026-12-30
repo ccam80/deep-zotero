@@ -95,23 +95,12 @@ CLI options:
 | `--item-key KEY [KEY ...]` | Index only these Zotero items |
 | `--title PATTERN` | Regex filter on title (case-insensitive) |
 | `--no-vision` | Skip vision table extraction for this run |
-| `--repair-figures` | Render figure images again instead of indexing (see below) |
 | `--config PATH` | Use a different config file |
 | `-v` | Debug logging |
 
-The indexer is incremental — it only processes items not already in the index. If you change a citation key, title or tag in Zotero, run the indexer again to update it in the index. Use `--force` after changing `chunk_size`, `embedding_dimensions`, or `ocr_language`.
+The indexer is incremental — it only processes items not already in the index. If you change a citation key, title or tag in Zotero, run the indexer again to update it in the index. When you run the indexer without `--item-key` or `--title`, it also removes the papers that are not in Zotero. A PDF needs a parent item in Zotero to be indexed. Use `--force` after changing `chunk_size`, `embedding_dimensions`, or `ocr_language`.
 
 You can also trigger indexing from the MCP client via the `index_library` tool.
-
-#### Repair figure images
-
-For papers indexed with version 0.3.0 or earlier, you get an empty `image_path` in search results. To render their images again, close every MCP client that uses one of these versions, then run:
-
-```bash
-deep-zotero-index --repair-figures
-```
-
-You do not need to index the papers again, and you make no paid API calls. Expect about 5 seconds for each page that has figures. You can stop it and run it again to continue, or use `--limit`, `--item-key` and `--title` to repair some papers first. Do not index papers while it runs. At the end you see a list of the figures left without an image. To extract one of these figures again, index its paper with `--force`. You pay for the API calls when you use `--force`.
 
 ### 5. Check it works
 
