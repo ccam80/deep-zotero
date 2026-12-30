@@ -1,4 +1,4 @@
-"""Extraction of figures and tables with the vision model."""
+"""Extract figures and tables with the vision model."""
 from __future__ import annotations
 
 import logging
@@ -79,7 +79,7 @@ class _Transcript:
 
     @property
     def is_from_fullpage(self) -> bool:
-        """True if the answer is from the full-page retry."""
+        """Return True if the answer is from the full-page retry."""
         return self.response is self.fullpage
 
 
@@ -510,10 +510,15 @@ def _drop_repeated_tables(
 
 
 def _assign_continuation_captions(tables: list[ExtractedTable]) -> None:
-    """Detect continuation tables and assign inherited captions.
+    """Give each continued table without a caption the caption of its first part, in place.
 
-    A table with no caption whose column headers match a captioned table
-    on a nearby page (within 2 pages) is treated as a continuation.
+    Recognise a continued table by comparing its column headers with those of the
+    captioned tables at most two pages away.
+
+    Parameters
+    ----------
+    tables : list of ExtractedTable
+        Tables of one document.
     """
     for t in tables:
         if t.caption and not t.caption.startswith(SYNTHETIC_CAPTION_PREFIX):

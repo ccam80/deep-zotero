@@ -107,7 +107,7 @@ You can also trigger indexing from the MCP client via the `index_library` tool.
 
 #### Update figures and tables
 
-Use `--update-visuals` for papers that you indexed without vision, or with an older version that extracted figures and tables differently:
+Use `--update-visuals` for papers that you indexed without vision, or with version 0.3.0 or earlier:
 
 ```bash
 deep-zotero-index --update-visuals

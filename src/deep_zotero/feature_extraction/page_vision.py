@@ -1,4 +1,4 @@
-"""Prompt, request and response for locating figures and tables on a whole page."""
+"""Render pages for the vision model and read the figures and tables from its answers."""
 from __future__ import annotations
 
 import json
@@ -60,7 +60,7 @@ class PageSpec:
 
 @dataclass
 class PageItem:
-    """Figure or table located on a page, with boxes in page coordinates."""
+    """Figure or table on a page, with its boxes in page coordinates."""
 
     kind: str  # "figure" or "table"
     bbox: tuple[float, float, float, float]
@@ -69,7 +69,7 @@ class PageItem:
 
 
 def render_page(page: pymupdf.Page) -> tuple[pymupdf.Pixmap, float]:
-    """Render a page at the highest resolution that the vision model accepts.
+    """Render a page as large as you can send it, up to ``_MAX_PAGE_DPI``.
 
     Parameters
     ----------

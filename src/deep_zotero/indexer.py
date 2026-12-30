@@ -796,7 +796,7 @@ class Indexer:
     def _replace_visuals(
         self, item: ZoteroItem, tables: list[ExtractedTable], figures: list[ExtractedFigure]
     ) -> None:
-        """Swap a paper's stored figures and tables; the old ones come back if storing fails."""
+        """Replace a paper's stored figures and tables, and restore the old ones if storing fails."""
         kinds = ["table", "figure"]
         meta = self.store.get_document_meta(item.item_key)
         doc_meta = {

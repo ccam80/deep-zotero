@@ -94,7 +94,7 @@ class TestFigures:
             page.draw_rect((0, 700, 100, 800), fill=(1, 0, 0), width=0)
             page.set_rotation(90)
             doc.save(str(path))
-        # The corner at the bottom left moves to the top left when you turn the page.
+        # Look for the corner at the top left because we turned the page clockwise.
         corner = PageItem("figure", (10, 10, 90, 90), "Fig. 1. Corner", None)
 
         [figure] = _extract(path, FakeAPI([[corner]]), tmp_path / "images").figures
