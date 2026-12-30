@@ -1,4 +1,4 @@
-"""Folders for saved figure images, and matching of stored figures to detected ones."""
+"""Manage the folders of figure images, and match stored figures to detected ones."""
 from __future__ import annotations
 
 import logging
@@ -16,7 +16,7 @@ _IMAGE_NAME_RE = re.compile(r"^fig_p\d+_(\d+)\.png$")
 
 
 def figures_root(chroma_db_path: Path) -> Path:
-    """Return the folder that holds the figure images of an index."""
+    """Return the folder for the figure images of an index."""
     return Path(chroma_db_path).parent / "figures"
 
 
@@ -33,18 +33,18 @@ def new_image_dir(root: Path, item_key: str) -> Path:
     Returns
     -------
     Path
-        Folder inside the paper's own folder. It does not exist yet.
+        New path inside the paper's own folder. The folder is not created.
     """
     return root / item_key / uuid.uuid4().hex[:12]
 
 
 def discard_image_dir(image_dir: Path) -> None:
-    """Delete the images of one extraction, and the paper's folder if that empties it."""
+    """Delete the images of one extraction, and the paper's folder if it is then empty."""
     _delete_tree(image_dir)
     try:
         image_dir.parent.rmdir()
     except OSError:
-        pass  # Keep the paper's folder because it is missing or holds other images.
+        pass  # We keep the paper's folder if there are other images in it.
 
 
 def keep_only_image_dir(image_dir: Path) -> None:
@@ -64,7 +64,7 @@ def _delete_tree(folder: Path) -> None:
 
 
 def own_image_path(root: Path, item_key: str, image_path: str) -> str:
-    """Return an image path only if you can trust it to show the paper's own figure.
+    """Return an image path if it is in the paper's own folder, otherwise an empty string.
 
     Parameters
     ----------
@@ -78,7 +78,7 @@ def own_image_path(root: Path, item_key: str, image_path: str) -> str:
     Returns
     -------
     str
-        ``image_path`` if the file exists inside the paper's own folder, otherwise "".
+        ``image_path``, or "" if there is no such file in the paper's folder.
     """
     if not image_path or not item_key:
         return ""
@@ -129,7 +129,7 @@ def match_figures(
     matches: dict[int, ExtractedFigure] = {}
     free = list(detected)
 
-    # Match by position first so that figures with identical captions stay in order.
+    # Match by position first so that we keep figures with identical captions in order.
     for is_same in (same_caption, same_number):
         for i, meta in enumerate(stored):
             fig = next((f for f in free if f.figure_index == positions[i]), None)
@@ -137,7 +137,7 @@ def match_figures(
                 matches[i] = fig
                 free.remove(fig)
 
-    # Accept a figure in a new position only if its caption is unique on both sides.
+    # Accept a new position only for a unique caption, because we cannot tell duplicates apart.
     for i, meta in enumerate(stored):
         if i in matches:
             continue

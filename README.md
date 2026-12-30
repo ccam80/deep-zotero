@@ -105,13 +105,13 @@ You can also trigger indexing from the MCP client via the `index_library` tool.
 
 #### Repair figure images
 
-Versions up to 0.3.0 saved the figure images of every paper in one folder, where papers overwrote each other's images. Search results leave `image_path` empty for these figures. To render the images again, close every MCP client that uses an older version, then run:
+For papers indexed with version 0.3.0 or earlier, you get an empty `image_path` in search results. To render their images again, close every MCP client that uses one of these versions, then run:
 
 ```bash
 deep-zotero-index --repair-figures
 ```
 
-The repair makes no paid API calls and does not change the text, tables or embeddings in the index. Expect about 5 seconds for each page that has figures. You can stop it and run it again to continue, or use `--limit`, `--item-key` and `--title` to repair some papers first. Do not index papers while it runs. At the end you see a list of the figures left without an image. To try to extract one of these figures again, index its paper with `--force`, which does make paid API calls.
+You do not need to index the papers again, and you make no paid API calls. Expect about 5 seconds for each page that has figures. You can stop it and run it again to continue, or use `--limit`, `--item-key` and `--title` to repair some papers first. Do not index papers while it runs. At the end you see a list of the figures left without an image. To extract one of these figures again, index its paper with `--force`. You pay for the API calls when you use `--force`.
 
 ### 5. Check it works
 
@@ -224,8 +224,7 @@ search_papers("impedance measurement", chunk_types=["table"])
 
 Table results add `table_index`, `caption`, `num_rows` and `num_cols`, with the
 table markdown in `passage`. Figure results add `figure_index`, `caption` and
-`image_path` (the extracted PNG, or empty if the paper has no image of its own
-for the figure), with the caption in `passage`.
+`image_path` (the extracted PNG, or empty if there is no image of the figure), with the caption in `passage`.
 
 Table and figure chunks carry `section` values of `table` and `figure` rather
 than the section they appeared in. Both weigh 1.0 in reranking.

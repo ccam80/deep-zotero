@@ -481,13 +481,13 @@ class Indexer:
 
     @property
     def _figures_root(self) -> Path:
-        """Folder that holds the figure images of every paper."""
+        """Return the folder for the figure images of all papers."""
         return figures_root(self.config.chroma_db_path)
 
     def _store_extraction(
         self, item: ZoteroItem, extraction, image_dir: Path, *, replace: bool
     ) -> tuple[int, int, str, dict, str]:
-        """Store an extraction, then delete the images that the index no longer uses.
+        """Store an extraction, then delete the paper's other images.
 
         Parameters
         ----------
@@ -513,7 +513,7 @@ class Indexer:
             raise
         keep_only_image_dir(image_dir)
         if result[0] == 0:
-            # Delete these images too because a paper without chunks has no figure records.
+            # Delete these images too because we store no figures for a paper without chunks.
             discard_image_dir(image_dir)
         return result
 
@@ -679,11 +679,11 @@ class Indexer:
         title_pattern: str | None = None,
     ) -> list[FigureRepairResult]:
         """
-        Render figure images again for papers whose images are not in their own folder.
+        Render figure images again for papers with images outside their own folder.
 
-        Update only the image paths in the index, without calling a paid API. Leave the
-        path empty if no detected figure matches the stored one. You can stop the repair
-        and run it again to continue. Do not index papers at the same time.
+        Update only the image paths in the index, and leave a path empty if you cannot
+        match the stored figure to a detected one. Call this again to continue after an
+        interruption. Do not index papers at the same time.
 
         Parameters
         ----------
@@ -719,7 +719,7 @@ class Indexer:
                 damaged[doc_id] = figures
 
         results = []
-        # Skip papers without a PDF before applying the limit, or they would use it up on every run.
+        # Set aside papers without a PDF first so that we do not count them towards the limit.
         repairable = {}
         for doc_id, figures in damaged.items():
             meta = next(iter(figures.values()))

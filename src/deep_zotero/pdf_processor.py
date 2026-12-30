@@ -542,15 +542,15 @@ def detect_document_figures(
     pdf_path : Path or str
         PDF to search.
     page_nums : list of int
-        One-based numbers of the pages to search. Numbers past the last page are ignored.
+        One-based numbers of the pages to search. You can include numbers past the last page.
     ocr_language : str
         Tesseract language code.
 
     Returns
     -------
     list of ExtractedFigure
-        Figures with ``figure_index`` as the position on their page. The caption is None
-        if none was found.
+        Figures with ``figure_index`` as the position on their page, and None as the
+        caption of a figure without one.
     """
     with pymupdf.open(str(pdf_path)) as source:
         pages = sorted({n - 1 for n in page_nums if 1 <= n <= len(source)})
@@ -564,7 +564,7 @@ def detect_document_figures(
         )
 
     figures: list[ExtractedFigure] = []
-    # Reopen the PDF because extraction can rotate pages and add OCR text to them.
+    # Reopen the PDF because pymupdf4llm may have rotated its pages or added OCR text.
     with pymupdf.open(str(pdf_path)) as doc:
         for i, chunk in zip(pages, page_chunks, strict=True):
             figures.extend(_extract_figures_for_page(

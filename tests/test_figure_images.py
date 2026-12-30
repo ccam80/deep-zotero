@@ -1,4 +1,4 @@
-"""Each paper keeps its own figure images, and shared ones can be rendered again."""
+"""Test that you get each paper's own figure images, and that you can repair shared ones."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -29,7 +29,7 @@ def _figure(caption: str | None, position: int = 0, page: int = 1) -> ExtractedF
 
 
 def _fake_extract(pdf_path, *, images_dir, **_kwargs) -> DocumentExtraction:
-    """Extract one figure, saving its image as the real extraction does."""
+    """Return an extraction with one figure, and save the figure's image."""
     fig = _figure("Figure 1. A square.")
     with pymupdf.open(str(pdf_path)) as doc:
         fig.image_path = render_figure(doc, 1, fig.bbox, Path(images_dir), 0)
@@ -42,7 +42,7 @@ def _fake_extract(pdf_path, *, images_dir, **_kwargs) -> DocumentExtraction:
 
 @pytest.fixture
 def indexer(mock_config, tmp_path: Path):
-    """Indexer over a real store and two papers with a figure in the same position."""
+    """Return an indexer for two papers with a figure in the same position."""
     items = []
     for key, color in COLORS.items():
         path = tmp_path / f"{key}.pdf"
@@ -184,18 +184,18 @@ class TestMatchFigures:
         assert match_figures(self._stored("Fig. 2. Text"), detected) == {0: detected[1]}
 
     def test_uncertain_figures_are_left_out(self):
-        # The number moved, and the number at the stored position differs.
+        # Reject a figure if we find its number only in a new position.
         detected = [_figure("Fig. 4. Other", 0), _figure("Fig. 5. Longer text", 1)]
         assert match_figures(self._stored("Fig. 5. Text"), detected) == {}
 
-        # Two stored figures share the caption of the only figure in a new position.
+        # Reject a caption that we stored twice because we cannot tell which figure we found.
         assert match_figures(self._stored("Same", "Same"), [_figure("Same", 7)]) == {}
 
 
 class TestRepair:
     @pytest.fixture
     def damaged(self, indexer: Indexer) -> Indexer:
-        """Index in which both papers point to one shared image."""
+        """Return an indexer with the same stored image path for both papers."""
         indexer.index_all()
         shared = indexer._figures_root / "fig_p001_00.png"
         shared.write_bytes(Path(_stored_path(indexer, "BLUE")).read_bytes())
