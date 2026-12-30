@@ -1124,11 +1124,12 @@ def resolve_pending_vision(
                 if needs_fullpage:
                     # Resend a layout crop as it is, because without a caption the model
                     # could transcribe a different table from the full page.
-                    rect = pymupdf.Rect(crop_info.crop_bbox if crop_info.from_layout else page.rect)
+                    rect = page.rect
+                    bbox = (rect.x0, rect.y0, rect.x1, rect.y1)
                     b2_specs.append(_vision_spec(
                         doc, pending.pdf_path, crop_info,
                         f"{doc_key}__fullpage_p{crop_info.page_num}_t{local_idx}",
-                        (rect.x0, rect.y0, rect.x1, rect.y1),
+                        crop_info.crop_bbox if crop_info.from_layout else bbox,
                     ))
                     b2_mapping.append((doc_key, local_idx, "fullpage"))
         finally:

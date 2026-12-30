@@ -112,6 +112,7 @@ def _make_doc_mock(pages=None):
     doc = MagicMock()
     doc.__getitem__ = MagicMock(side_effect=lambda i: (pages or [])[i])
     doc.close = MagicMock()
+    doc.__enter__.return_value = doc
     return doc
 
 
