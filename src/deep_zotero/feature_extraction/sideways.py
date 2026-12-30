@@ -20,7 +20,7 @@ _MIN_READING_GAIN = 2.0
 _MIN_READING_SCORE = 100
 
 _COMPARE_DPI = 150
-_READ_DPI = 300
+_READ_DPI = 400
 
 # We test a strip at the edge of a page for upright text up to this height in points.
 _MAX_EDGE_LINE_HEIGHT = 24.0

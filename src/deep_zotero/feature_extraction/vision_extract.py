@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -586,13 +587,26 @@ _GARBLE_WARNING = (
 )
 
 
-def build_common_ctx(raw_text: str, caption: str | None, garbled: bool = False) -> str:
+_OCR_WARNING = (
+    "⚠ WARNING: The raw text below is OCR output. It may have wrong digits and "
+    "missing decimal points. TRUST THE IMAGE over the raw text for every value, "
+    "including numbers."
+)
+
+
+def build_common_ctx(
+    raw_text: str, caption: str | None, garbled: bool = False, from_ocr: bool = False,
+) -> str:
     """Build the common context block shared by all agents for a table.
 
-    Prepends a garble warning when *garbled* is True so agents trust the
+    Prepend a garble warning when *garbled* is True so agents trust the
     image for symbols while still using raw text for numbers/digits.
+    Prepend an OCR warning when *from_ocr* is True so agents trust the
+    image for every value.
     """
     parts: list[str] = []
+    if from_ocr:
+        parts.append(_OCR_WARNING)
     if garbled:
         parts.append(_GARBLE_WARNING)
     parts.append(f"## Raw extracted text\n\n{raw_text}")
@@ -687,6 +701,41 @@ def to_page_rect(
     return tuple((pymupdf.Rect(rect) + (*corner, *corner)) * ~turn)
 
 
+# Stay within both limits because Anthropic shrinks larger images for Claude 4.7 and later.
+_MAX_IMAGE_EDGE = 2576
+_MAX_IMAGE_TOKENS = 4784
+_IMAGE_PATCH = 28
+
+# We send JPEG above this PNG size to stay below the API limit of 10 MB in base64.
+_MAX_PNG_BYTES = 7_000_000
+
+
+def _largest_dpi(width: float, height: float) -> int:
+    """Return the highest resolution at which Anthropic does not shrink an image.
+
+    Parameters
+    ----------
+    width, height : float
+        Size of the image in points.
+
+    Returns
+    -------
+    int
+        Resolution in dots per inch.
+    """
+    def patches(size: float, dpi: int) -> int:
+        # Allow one extra pixel because PyMuPDF rounds a clip outwards.
+        return math.ceil((math.ceil(size * dpi / 72) + 1) / _IMAGE_PATCH)
+
+    dpi = int(_MAX_IMAGE_EDGE / max(width, height) * 72)
+    while dpi > 1 and (
+        max(patches(width, dpi), patches(height, dpi)) * _IMAGE_PATCH > _MAX_IMAGE_EDGE
+        or patches(width, dpi) * patches(height, dpi) > _MAX_IMAGE_TOKENS
+    ):
+        dpi -= 1
+    return dpi
+
+
 def _split_into_strips(
     bbox: tuple[float, float, float, float],
     overlap_frac: float = 0.15,
@@ -728,18 +777,17 @@ def render_table_region(
     bbox: tuple[float, float, float, float],
     *,
     dpi_floor: int = 150,
-    dpi_cap: int = 300,
+    dpi_cap: int = 400,
     strip_dpi_threshold: int = 200,
     rotation: int = 0,
 ) -> list[tuple[bytes, str]]:
-    """Render a table region as one or more PNGs.
+    """Render a table region as one or more images.
 
-    Returns list of (png_bytes, media_type). Usually 1 image; multiple
+    Returns list of (image_bytes, media_type). Usually 1 image; multiple
     when crop height > width and effective DPI < strip_dpi_threshold.
 
-    The Anthropic API resizes images so the long edge is 1568px.
-    When height is the long edge, effective DPI drops. Strips fix
-    this by splitting tall crops so width becomes the long edge.
+    Split tall crops into strips to keep a high resolution within the
+    image size limits of the vision API.
 
     Args:
         page: PyMuPDF page object.
@@ -752,23 +800,24 @@ def render_table_region(
         rotation: Clockwise degrees by which to turn the region, a multiple of 90.
     """
     width, height = rotated_size(bbox, rotation)
-    width_in = width / 72
-    height_in = height / 72
-    long_edge_in = max(width_in, height_in)
-    effective_dpi = 1568 / long_edge_in
+    largest_dpi = _largest_dpi(width, height)
 
     # We split the turned region so that we keep whole lines of text in each strip.
     regions = [(0.0, 0.0, width, height)]
-    if height_in > width_in and effective_dpi < strip_dpi_threshold:
+    if height > width and largest_dpi < strip_dpi_threshold:
         regions = _split_into_strips(regions[0])
-        long_edge_in = width_in
-    dpi = max(dpi_floor, min(dpi_cap, int(1568 / long_edge_in)))
+        largest_dpi = _largest_dpi(width, width)
+    dpi = max(dpi_floor, min(dpi_cap, largest_dpi))
     matrix = pymupdf.Matrix(dpi / 72, dpi / 72).prerotate(rotation)
 
     images: list[tuple[bytes, str]] = []
     for region in regions:
         clip = pymupdf.Rect(to_page_rect(region, bbox, rotation))
-        images.append((page.get_pixmap(matrix=matrix, clip=clip).tobytes("png"), "image/png"))
+        pix = page.get_pixmap(matrix=matrix, clip=clip)
+        data, media_type = pix.tobytes("png"), "image/png"
+        if len(data) > _MAX_PNG_BYTES:
+            data, media_type = pix.tobytes("jpeg", jpg_quality=95), "image/jpeg"
+        images.append((data, media_type))
     return images
 
 

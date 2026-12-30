@@ -766,6 +766,7 @@ def _vision_spec(
         caption=crop_info.caption_text,
         garbled=False,
         rotation=crop_info.rotation,
+        from_ocr=crop_info.raw_text is not None,
     )
 
 

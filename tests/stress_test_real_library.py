@@ -600,7 +600,7 @@ def run_stress_test():
             ocr_language="eng",
             openalex_email=None,
             vision_enabled=False,
-            vision_model="claude-haiku-4-5-20251001",
+            vision_model="claude-haiku-5-5",
             anthropic_api_key=None,
         )
 
@@ -1768,7 +1768,7 @@ def write_debug_database(
                     con,
                     table_id=table_id,
                     agent_idx=0,
-                    model="claude-haiku-4-5-20251001",
+                    model="claude-haiku-5-5",
                     raw_response=vd["raw_response"],
                     headers_json=json.dumps(vd["headers"]),
                     rows_json=json.dumps(vd["rows"]),
@@ -2038,7 +2038,7 @@ def run_vision_only(paper_filter: str | None, db_path: Path):
                     con,
                     table_id=table_id,
                     agent_idx=0,
-                    model="claude-haiku-4-5-20251001",
+                    model="claude-haiku-5-5",
                     raw_response=vd["raw_response"],
                     headers_json=json.dumps(vd["headers"]),
                     rows_json=json.dumps(vd["rows"]),

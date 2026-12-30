@@ -52,6 +52,7 @@ def test_sideways_table_is_read_and_queued_for_vision(tmp_path, rotation):
     [spec] = ex.pending_vision.specs
     assert spec.rotation == rotation
     assert "BUTCHER" in spec.raw_text
+    assert spec.from_ocr
     with pymupdf.open(str(path)) as doc:
         header = pymupdf.Point(200, 57)
         assert header not in pymupdf.Rect(spec.bbox)
