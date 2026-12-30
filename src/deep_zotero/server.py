@@ -11,6 +11,7 @@ from . import index_stats
 from . import __version__
 from .config import Config
 from .embedder import Embedder
+from .figure_images import figures_root, own_image_path
 from .vector_store import VectorStore
 from .retriever import Retriever
 from .reranker import (
@@ -335,7 +336,9 @@ def _type_specific_fields(r) -> dict:
         return {
             "figure_index": meta.get("figure_index", 0),
             "caption": meta.get("caption", ""),
-            "image_path": meta.get("image_path", ""),
+            "image_path": own_image_path(
+                figures_root(_get_store().db_path), r.doc_id, meta.get("image_path", "")
+            ),
         }
     return {}
 

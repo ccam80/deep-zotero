@@ -3,18 +3,28 @@ import hashlib
 import json
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+import pymupdf
 from tqdm import tqdm
 from .config import Config
 from .index_stats import refresh_index_stats
 from .zotero_client import ZoteroClient
-from .pdf_processor import extract_document
+from .pdf_processor import detect_document_figures, extract_document
+from .feature_extraction.methods.figure_detection import render_figure
 from .chunker import Chunker
 from .embedder import create_embedder
 from .vector_store import VectorStore
 from .journal_ranker import JournalRanker
 from .models import ZoteroItem
+from .figure_images import (
+    discard_image_dir,
+    figures_root,
+    keep_only_image_dir,
+    match_figures,
+    new_image_dir,
+    own_image_path,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +75,17 @@ class IndexResult:
     n_chunks: int = 0
     n_tables: int = 0
     quality_grade: str = ""  # A/B/C/D/F quality grade per document
+
+
+@dataclass
+class FigureRepairResult:
+    """Outcome of repairing the figure images of one paper."""
+    item_key: str
+    title: str
+    status: str          # "repaired", "failed", "no_pdf"
+    reason: str = ""
+    n_repaired: int = 0
+    unmatched: list[str] = field(default_factory=list)  # Captions of figures left without an image
 
 
 class Indexer:
@@ -292,8 +313,8 @@ class Indexer:
         }
 
         # ---- Phase 1: Extract all documents (vision specs collected but deferred) ----
-        figures_dir = self.config.chroma_db_path.parent / "figures"
         doc_extractions: dict[str, tuple[ZoteroItem, object]] = {}  # item_key -> (item, extraction)
+        image_dirs: dict[str, Path] = {}
 
         total_to_extract = len(to_index)
         extraction_times: list[float] = []
@@ -302,6 +323,7 @@ class Indexer:
 
         for i, item in enumerate(tqdm(to_index, desc="Extracting"), 1):
             t0 = time.perf_counter()
+            image_dir = new_image_dir(self._figures_root, item.item_key)
             try:
                 logger.debug(
                     f"Starting extraction {item.item_key}: "
@@ -310,12 +332,14 @@ class Indexer:
                 extraction = extract_document(
                     item.pdf_path,
                     write_images=True,
-                    images_dir=figures_dir,
+                    images_dir=image_dir,
                     ocr_language=self.config.ocr_language,
                     vision_api=self._vision_api,
                 )
                 doc_extractions[item.item_key] = (item, extraction)
+                image_dirs[item.item_key] = image_dir
             except Exception as e:
+                discard_image_dir(image_dir)
                 logger.error(f"Failed to extract {item.item_key}: {type(e).__name__}: {e}")
                 results.append(IndexResult(
                     item.item_key, item.title, "failed",
@@ -383,10 +407,9 @@ class Indexer:
         for idx, (item_key, (item, extraction)) in enumerate(doc_extractions.items(), 1):
             t0 = time.perf_counter()
             try:
-                if item_key in pending_delete:
-                    n_chunks, n_tables, reason, extraction_stats, quality_grade = self._replace_document(item, extraction)
-                else:
-                    n_chunks, n_tables, reason, extraction_stats, quality_grade = self._index_extraction(item, extraction)
+                n_chunks, n_tables, reason, extraction_stats, quality_grade = self._store_extraction(
+                    item, extraction, image_dirs[item_key], replace=item_key in pending_delete
+                )
 
                 # Aggregate extraction stats
                 for key in ["total_pages", "text_pages", "ocr_pages", "empty_pages"]:
@@ -456,29 +479,72 @@ class Indexer:
 
         return {"results": results, "message": message, **counts}
 
-    def _extract_single(self, item: ZoteroItem):
+    @property
+    def _figures_root(self) -> Path:
+        """Folder that holds the figure images of every paper."""
+        return figures_root(self.config.chroma_db_path)
+
+    def _store_extraction(
+        self, item: ZoteroItem, extraction, image_dir: Path, *, replace: bool
+    ) -> tuple[int, int, str, dict, str]:
+        """Store an extraction, then delete the images that the index no longer uses.
+
+        Parameters
+        ----------
+        item : ZoteroItem
+            Paper to store.
+        extraction : DocumentExtraction
+            Extraction with its vision work resolved.
+        image_dir : Path
+            Folder of the images saved by this extraction.
+        replace : bool
+            True if the paper is already in the index.
+
+        Returns
+        -------
+        tuple
+            Result of ``_index_extraction``.
+        """
+        store = self._replace_document if replace else self._index_extraction
+        try:
+            result = store(item, extraction)
+        except Exception:
+            discard_image_dir(image_dir)
+            raise
+        keep_only_image_dir(image_dir)
+        if result[0] == 0:
+            # Delete these images too because a paper without chunks has no figure records.
+            discard_image_dir(image_dir)
+        return result
+
+    def _extract_single(self, item: ZoteroItem, image_dir: Path):
         """Extract one document with its vision work resolved (index_all batches vision instead)."""
         if item.pdf_path is None or not item.pdf_path.exists():
             raise FileNotFoundError(f"PDF not found for {item.item_key}")
 
-        figures_dir = self.config.chroma_db_path.parent / "figures"
-        extraction = extract_document(
-            item.pdf_path,
-            write_images=True,
-            images_dir=figures_dir,
-            ocr_language=self.config.ocr_language,
-            vision_api=self._vision_api,
-        )
+        try:
+            extraction = extract_document(
+                item.pdf_path,
+                write_images=True,
+                images_dir=image_dir,
+                ocr_language=self.config.ocr_language,
+                vision_api=self._vision_api,
+            )
 
-        if extraction.pending_vision is not None and self._vision_api:
-            from .pdf_processor import resolve_pending_vision
-            resolve_pending_vision({item.item_key: extraction}, self._vision_api)
+            if extraction.pending_vision is not None and self._vision_api:
+                from .pdf_processor import resolve_pending_vision
+                resolve_pending_vision({item.item_key: extraction}, self._vision_api)
+        except Exception:
+            discard_image_dir(image_dir)
+            raise
 
         return extraction
 
     def _index_document_detailed(self, item: ZoteroItem) -> tuple[int, int, str, dict, str]:
         """Extract and index a single document."""
-        return self._index_extraction(item, self._extract_single(item))
+        image_dir = new_image_dir(self._figures_root, item.item_key)
+        extraction = self._extract_single(item, image_dir)
+        return self._store_extraction(item, extraction, image_dir, replace=False)
 
     def _index_extraction(self, item: ZoteroItem, extraction) -> tuple[int, int, str, dict, str]:
         """
@@ -595,9 +661,149 @@ class Indexer:
         if not item:
             return 0
         self._keep_indexed_pdf(item)
-        extraction = self._extract_single(item)
-        n_chunks, _n_tables, _reason, _stats, _quality = self._replace_document(item, extraction)
+        image_dir = new_image_dir(self._figures_root, item.item_key)
+        extraction = self._extract_single(item, image_dir)
+        n_chunks, _n_tables, _reason, _stats, _quality = self._store_extraction(
+            item, extraction, image_dir, replace=True
+        )
         return n_chunks
+
+    # ------------------------------------------------------------------
+    # Figure image repair
+    # ------------------------------------------------------------------
+
+    def repair_figures(
+        self,
+        limit: int | None = None,
+        item_key: str | list[str] | None = None,
+        title_pattern: str | None = None,
+    ) -> list[FigureRepairResult]:
+        """
+        Render figure images again for papers whose images are not in their own folder.
+
+        Update only the image paths in the index, without calling a paid API. Leave the
+        path empty if no detected figure matches the stored one. You can stop the repair
+        and run it again to continue. Do not index papers at the same time.
+
+        Parameters
+        ----------
+        limit : int, optional
+            Maximum number of papers to repair.
+        item_key : str or list of str, optional
+            Repair only the papers with these Zotero keys.
+        title_pattern : str, optional
+            Repair only the papers whose title matches this regex.
+
+        Returns
+        -------
+        list of FigureRepairResult
+            One result for each paper that needed a repair.
+        """
+        item_keys = [item_key] if isinstance(item_key, str) else item_key
+        items = {
+            i.item_key: i for i in self.zotero.get_all_items_with_pdfs(
+                item_keys=item_keys, title_pattern=title_pattern
+            )
+        }
+        damaged = {}
+        for doc_id, figures in self.store.get_figures().items():
+            if title_pattern and doc_id not in items:
+                continue
+            if item_keys and doc_id not in item_keys:
+                continue
+            if any(
+                meta.get("image_path")
+                and not own_image_path(self._figures_root, doc_id, meta["image_path"])
+                for meta in figures.values()
+            ):
+                damaged[doc_id] = figures
+
+        results = []
+        # Skip papers without a PDF before applying the limit, or they would use it up on every run.
+        repairable = {}
+        for doc_id, figures in damaged.items():
+            meta = next(iter(figures.values()))
+            path = self._find_indexed_pdf(items.get(doc_id), meta.get("pdf_hash"))
+            if path is None:
+                results.append(FigureRepairResult(
+                    doc_id, meta.get("doc_title", ""), "no_pdf",
+                    reason="the indexed PDF is not in Zotero"))
+            else:
+                repairable[doc_id] = path
+        selected = list(repairable.items())[:limit]
+
+        for doc_id, path in tqdm(selected, desc="Repairing figures"):
+            figures = damaged[doc_id]
+            title = next(iter(figures.values())).get("doc_title", "")
+            try:
+                n_repaired, unmatched = self._repair_document_figures(doc_id, path, figures)
+                results.append(FigureRepairResult(
+                    doc_id, title, "repaired", n_repaired=n_repaired, unmatched=unmatched))
+            except Exception as e:
+                logger.error(f"Failed to repair figures of {doc_id}: {type(e).__name__}: {e}")
+                results.append(FigureRepairResult(
+                    doc_id, title, "failed", reason=f"{type(e).__name__}: {e}"))
+        return results
+
+    def _find_indexed_pdf(self, item: ZoteroItem | None, pdf_hash: str | None) -> Path | None:
+        """Return the item's PDF with the given hash, or None."""
+        if item is None or not pdf_hash:
+            return None
+        for path in [item.pdf_path, *item.other_pdf_paths]:
+            if path and path.exists() and self._pdf_hash(path) == pdf_hash:
+                return path
+        return None
+
+    def _repair_document_figures(
+        self, doc_id: str, pdf_path: Path, figures: dict[str, dict]
+    ) -> tuple[int, list[str]]:
+        """Render one paper's stored figures into its own folder and update their paths.
+
+        Parameters
+        ----------
+        doc_id : str
+            Zotero item key of the paper.
+        pdf_path : Path
+            PDF that was indexed.
+        figures : dict of str to dict
+            Metadata of the stored figures, by chunk ID.
+
+        Returns
+        -------
+        n_repaired : int
+            Number of figures with a new image.
+        unmatched : list of str
+            Captions of the figures left without an image.
+        """
+        by_page: dict[int, list[str]] = {}
+        for chunk_id, meta in figures.items():
+            by_page.setdefault(meta["page_num"], []).append(chunk_id)
+        detected = detect_document_figures(
+            pdf_path, list(by_page), ocr_language=self.config.ocr_language
+        )
+
+        image_dir = new_image_dir(self._figures_root, doc_id)
+        image_paths = dict.fromkeys(figures, "")
+        try:
+            with pymupdf.open(str(pdf_path)) as doc:
+                for page_num, chunk_ids in by_page.items():
+                    matches = match_figures(
+                        [figures[c] for c in chunk_ids],
+                        [f for f in detected if f.page_num == page_num],
+                    )
+                    for i, fig in matches.items():
+                        image = render_figure(
+                            doc, page_num, fig.bbox, image_dir, fig.figure_index
+                        )
+                        if image:
+                            image_paths[chunk_ids[i]] = str(image)
+            self.store.update_image_paths(image_paths)
+        except Exception:
+            discard_image_dir(image_dir)
+            raise
+        keep_only_image_dir(image_dir)
+        unmatched = [figures[c].get("caption", "") for c, path in image_paths.items() if not path]
+        return len(figures) - len(unmatched), unmatched
 
     def get_stats(self) -> dict:
         """Get index statistics."""

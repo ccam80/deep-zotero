@@ -418,7 +418,11 @@ class TestResultCarriesChunkType:
         r = wired.search_papers(required_terms=["heart"])[0]
         assert "image_path" not in r and "num_rows" not in r
 
-    def test_figure_result_carries_image_path(self, store: VectorStore, wired):
+    @pytest.mark.parametrize("folder", ["FIG003", "OTHER"])
+    def test_figure_result_has_only_its_own_papers_image(self, store: VectorStore, wired, folder):
+        image = store.db_path.parent / "figures" / folder / "run" / "fig.png"
+        image.parent.mkdir(parents=True)
+        image.touch()
         store.collection.add(
             ids=["FIG003_fig_0000"],
             embeddings=[[0.1] * 768],
@@ -428,7 +432,7 @@ class TestResultCarriesChunkType:
                 "year": 2019, "page_num": 3, "chunk_index": 0,
                 "chunk_type": "figure", "section": "figure",
                 "caption": "Figure 1. Electrode placement on the torso.",
-                "image_path": "/figs/FIG003_p3_0.png", "figure_index": 0,
+                "image_path": str(image), "figure_index": 0,
             }],
         )
         r = next(
@@ -436,7 +440,7 @@ class TestResultCarriesChunkType:
             if x["doc_id"] == "FIG003"
         )
         assert r["chunk_type"] == "figure"
-        assert r["image_path"] == "/figs/FIG003_p3_0.png"
+        assert r["image_path"] == (str(image) if folder == "FIG003" else "")
         assert r["caption"].startswith("Figure 1.")
         assert r["figure_index"] == 0
 

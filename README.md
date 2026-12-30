@@ -95,12 +95,23 @@ CLI options:
 | `--item-key KEY [KEY ...]` | Index only these Zotero items |
 | `--title PATTERN` | Regex filter on title (case-insensitive) |
 | `--no-vision` | Skip vision table extraction for this run |
+| `--repair-figures` | Render figure images again instead of indexing (see below) |
 | `--config PATH` | Use a different config file |
 | `-v` | Debug logging |
 
 The indexer is incremental — it only processes items not already in the index. If you change a citation key, title or tag in Zotero, run the indexer again to update it in the index. Use `--force` after changing `chunk_size`, `embedding_dimensions`, or `ocr_language`.
 
 You can also trigger indexing from the MCP client via the `index_library` tool.
+
+#### Repair figure images
+
+Versions up to 0.3.0 saved the figure images of every paper in one folder, where papers overwrote each other's images. Search results leave `image_path` empty for these figures. To render the images again, close every MCP client that uses an older version, then run:
+
+```bash
+deep-zotero-index --repair-figures
+```
+
+The repair makes no paid API calls and does not change the text, tables or embeddings in the index. Expect about 5 seconds for each page that has figures. You can stop it and run it again to continue, or use `--limit`, `--item-key` and `--title` to repair some papers first. Do not index papers while it runs. At the end you see a list of the figures left without an image. To try to extract one of these figures again, index its paper with `--force`, which does make paid API calls.
 
 ### 5. Check it works
 
@@ -213,7 +224,8 @@ search_papers("impedance measurement", chunk_types=["table"])
 
 Table results add `table_index`, `caption`, `num_rows` and `num_cols`, with the
 table markdown in `passage`. Figure results add `figure_index`, `caption` and
-`image_path` (the extracted PNG), with the caption in `passage`.
+`image_path` (the extracted PNG, or empty if the paper has no image of its own
+for the figure), with the caption in `passage`.
 
 Table and figure chunks carry `section` values of `table` and `figure` rather
 than the section they appeared in. Both weigh 1.0 in reranking.
