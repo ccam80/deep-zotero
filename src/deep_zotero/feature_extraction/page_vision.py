@@ -3,36 +3,58 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import pymupdf
 
-from .vision_extract import _largest_dpi
-
 logger = logging.getLogger(__name__)
 
-_MAX_PAGE_DPI = 216
-_MAX_ZOOM_DPI = 400
+# Anthropic shrinks an image above either limit for Claude 4.7 and later.
+_MAX_IMAGE_EDGE = 2576
+_MAX_IMAGE_TOKENS = 4784
+_IMAGE_PATCH = 28
 
-PAGE_SYSTEM = """You locate the figures and tables on a page of a document.
+# A page gains no detail above this resolution.
+_MAX_DPI = 600
+
+PAGE_SYSTEM = """You read the figures and tables on one page of a document.
+
+You get an image of the page, and the text that the PDF file stores for the page. The stored \
+text can be missing, out of order or wrong. Where it differs from the image, follow the image.
+
+First give turn, the clockwise degrees by which to turn the page image so that its figures and tables are upright. For most pages this is 0. If it is not 0, you get the page again, turned.
 
 Return every figure and every table on the page. For each one give:
 - kind: "figure" or "table".
-- box: the box around the full figure or table, including all of its panels, labels and notes.
-- caption: its full caption as printed, starting with its number, or "" if it has none.
+- box: the box around the whole figure or table, with all of its panels, labels and notes.
+- caption: its full caption as printed, starting with its label, or "" if it has none.
 - caption_box: the box around its caption, or [] if it has none.
 - number: its number as printed in the caption, such as "4", "II" or "A1", or "" if it has none.
-- continues_previous: true if it is a table that continues the last table on the previous page.
+- continued: true if it is a later part of a table that began on an earlier page. Then give \
+the caption and number of that table.
+- rows: for a table, a copy of the table, cell for cell. For a figure, [].
+- notes: for a table, the notes printed under it, or "".
 
-Give each box as [x1, y1, x2, y2] in pixel coordinates of the page image.
+Copy a table as a grid. Give one list for each printed row, from the top, with the heading \
+rows first. In each list give one string for each column, from the left, so that the cells of \
+a printed column have the same position in every row. Copy the text of each cell as printed. \
+Use "" for an empty cell. For a cell that spans several columns or rows, put its text in its \
+first position and "" in the others. Write in LaTeX what plain text cannot show, such as \
+superscripts and fractions. Do not add, move, merge, split or relabel anything.
 
-If you need to see more to be sure of your answer, ask for it and you will get another turn:
-- see_neighbours: true to see the previous and next pages. Ask if a table says that it \
-continues, or if a table without a caption could continue one from the previous page.
-- zoom_boxes: boxes around areas to see at a higher resolution. Ask if you cannot read a \
-character in a caption, or cannot tell where one captioned figure ends and the next begins. \
-Return [] if the page is clear."""
+Give each box as [x1, y1, x2, y2] in pixels of the page image.
+
+You can ask to see more before you settle your answer. You then get another turn with what \
+you asked for:
+- pages: the numbers of other pages of the document, for example to see where a table began \
+or where it goes on.
+- zooms: areas of this page to see enlarged. The page image is too coarse to show every small \
+mark, such as a minus sign, an accent, a decimal point or a subscript, so zoom in on whatever \
+you cannot read with certainty. Give each area's box and its turn, the clockwise degrees by \
+which to turn the area so that its text is upright.
+Return [] for both if you need nothing more."""
 
 _BOX_SCHEMA = {"type": "array", "items": {"type": "integer"}}
 _ITEM_PROPERTIES = {
@@ -41,27 +63,31 @@ _ITEM_PROPERTIES = {
     "caption": {"type": "string"},
     "caption_box": _BOX_SCHEMA,
     "number": {"type": "string"},
-    "continues_previous": {"type": "boolean"},
+    "continued": {"type": "boolean"},
+    "rows": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
+    "notes": {"type": "string"},
 }
-# Keep the items first, so that the model looks at the page before it decides to ask for more.
-PAGE_SCHEMA = {
-    "type": "object",
-    "additionalProperties": False,
-    "required": ["items", "see_neighbours", "zoom_boxes"],
-    "properties": {
-        "items": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": list(_ITEM_PROPERTIES),
-                "properties": _ITEM_PROPERTIES,
-            },
-        },
-        "see_neighbours": {"type": "boolean"},
-        "zoom_boxes": {"type": "array", "items": _BOX_SCHEMA},
-    },
-}
+_TURN_SCHEMA = {"type": "integer", "enum": [0, 90, 180, 270]}
+_ZOOM_PROPERTIES = {"box": _BOX_SCHEMA, "turn": _TURN_SCHEMA}
+
+
+def _object(properties: dict) -> dict:
+    """Return the schema of an object that has exactly these properties."""
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": list(properties),
+        "properties": properties,
+    }
+
+
+# Keep the items before the requests, so that the model reads the page before it asks for more.
+PAGE_SCHEMA = _object({
+    "turn": _TURN_SCHEMA,
+    "items": {"type": "array", "items": _object(_ITEM_PROPERTIES)},
+    "pages": {"type": "array", "items": {"type": "integer"}},
+    "zooms": {"type": "array", "items": _object(_ZOOM_PROPERTIES)},
+})
 
 
 @dataclass
@@ -82,7 +108,36 @@ class PageItem:
     caption: str
     caption_bbox: tuple[float, float, float, float] | None
     number: str = ""  # As printed, such as "4", "II" or "A1"
-    continues_previous: bool = False  # True if it continues the last table on the previous page
+    continued: bool = False  # True if it is a later part of a table from an earlier page
+    rows: list[list[str]] = field(default_factory=list)  # Cells of a table, as printed
+    notes: str = ""  # Notes printed under a table
+
+
+@dataclass
+class PageView:
+    """Image of a page as the model sees it."""
+
+    rect: tuple[float, float, float, float]  # Page in page coordinates
+    turn: int  # Clockwise degrees by which the page is turned
+    points_per_pixel: float
+
+    def to_page(self, box: list[int]) -> tuple[float, float, float, float] | None:
+        """Convert a box in pixels of the image to page coordinates, or return None for no box."""
+        if len(box) != 4 or box[0] >= box[2] or box[1] >= box[3]:
+            return None
+        turn = pymupdf.Matrix(self.turn)
+        corner = (pymupdf.Rect(self.rect) * turn).tl
+        turned = pymupdf.Rect([v * self.points_per_pixel for v in box]) + (*corner, *corner)
+        return tuple(turned * ~turn)
+
+
+@dataclass
+class Zoom:
+    """Area of a page that the model asked to see enlarged."""
+
+    bbox: tuple[float, float, float, float]
+    turn: int  # Clockwise degrees by which to turn the area of the page
+    pixel_box: list[int]  # Area in pixels of the image that the model saw
 
 
 @dataclass
@@ -91,81 +146,127 @@ class PageAnswer:
 
     items: list[PageItem]
     raw_text: str = ""  # Answer as the model gave it
-    see_neighbours: bool = False
-    zoom_bboxes: list[tuple[float, float, float, float]] = field(default_factory=list)
+    turn: int = 0  # Clockwise degrees by which the model wants the page image turned
+    pages: list[int] = field(default_factory=list)  # Other pages that the model asked to see
+    zooms: list[Zoom] = field(default_factory=list)
 
     @property
     def needs_more(self) -> bool:
         """Return True if the model asked for more images."""
-        return self.see_neighbours or bool(self.zoom_bboxes)
+        return bool(self.pages or self.zooms)
 
 
-def render_page(page: pymupdf.Page) -> tuple[pymupdf.Pixmap, float]:
-    """Render a page as large as you can send it, up to ``_MAX_PAGE_DPI``.
+def load_page(doc: pymupdf.Document, page_num: int) -> pymupdf.Page:
+    """Return a page whose text coordinates match its image coordinates."""
+    page = doc[page_num - 1]
+    # Remove the rotation because PyMuPDF gives text coordinates for the unrotated page.
+    page.remove_rotation()
+    return page
+
+
+def _largest_dpi(width: float, height: float) -> int:
+    """Return the highest resolution at which Anthropic does not shrink an image.
+
+    Parameters
+    ----------
+    width, height : float
+        Size of the image in points.
+
+    Returns
+    -------
+    int
+        Resolution in dots per inch, at most ``_MAX_DPI``.
+    """
+    def patches(size: float, dpi: int) -> int:
+        # Allow one extra pixel because PyMuPDF rounds a clip outwards.
+        return math.ceil((math.ceil(size * dpi / 72) + 1) / _IMAGE_PATCH)
+
+    dpi = min(_MAX_DPI, int(_MAX_IMAGE_EDGE / max(width, height) * 72))
+    while dpi > 1 and (
+        max(patches(width, dpi), patches(height, dpi)) * _IMAGE_PATCH > _MAX_IMAGE_EDGE
+        or patches(width, dpi) * patches(height, dpi) > _MAX_IMAGE_TOKENS
+    ):
+        dpi -= 1
+    return dpi
+
+
+def _render(page: pymupdf.Page, clip: pymupdf.Rect, turn: int) -> tuple[pymupdf.Pixmap, float]:
+    """Render part of a page, turned, as large as you can send it, with its points per pixel."""
+    width, height = (clip.height, clip.width) if turn % 180 else (clip.width, clip.height)
+    dpi = _largest_dpi(width, height)
+    matrix = pymupdf.Matrix(dpi / 72, dpi / 72).prerotate(turn)
+    return page.get_pixmap(matrix=matrix, clip=clip), 72 / dpi
+
+
+def render_page(page: pymupdf.Page, turn: int = 0) -> tuple[pymupdf.Pixmap, PageView]:
+    """Render a page as large as you can send it.
 
     Parameters
     ----------
     page : pymupdf.Page
         Page to render.
+    turn : int
+        Clockwise degrees by which to turn the page, a multiple of 90.
 
     Returns
     -------
     image : pymupdf.Pixmap
         Image of the page.
-    points_per_pixel : float
-        Factor that converts pixel coordinates to page coordinates.
+    view : PageView
+        View that converts boxes in the image to page coordinates.
     """
-    dpi = min(_MAX_PAGE_DPI, _largest_dpi(page.rect.width, page.rect.height))
-    return page.get_pixmap(dpi=dpi), 72 / dpi
+    image, points_per_pixel = _render(page, page.rect, turn)
+    return image, PageView(tuple(page.rect), turn, points_per_pixel)
 
 
-def render_zoom(page: pymupdf.Page, bbox: tuple[float, float, float, float]) -> pymupdf.Pixmap:
-    """Render part of a page as large as you can send it, up to ``_MAX_ZOOM_DPI``."""
-    clip = pymupdf.Rect(bbox) & page.rect
-    return page.get_pixmap(clip=clip, dpi=min(_MAX_ZOOM_DPI, _largest_dpi(clip.width, clip.height)))
+def render_zoom(page: pymupdf.Page, zoom: Zoom) -> pymupdf.Pixmap:
+    """Render the area of a page that the model asked to see enlarged."""
+    return _render(page, pymupdf.Rect(zoom.bbox) & page.rect, zoom.turn)[0]
 
 
-def parse_page_response(raw_text: str, points_per_pixel: float) -> PageAnswer | None:
+def parse_page_response(raw_text: str, view: PageView) -> PageAnswer | None:
     """Convert the model's answer for a page to figures, tables and requests.
 
     Parameters
     ----------
     raw_text : str
         Answer that follows ``PAGE_SCHEMA``.
-    points_per_pixel : float
-        Factor returned by ``render_page``.
+    view : PageView
+        View returned by ``render_page`` for the image that the model saw.
 
     Returns
     -------
     PageAnswer or None
         Answer with boxes in page coordinates, or None if you cannot use the answer.
     """
-    def to_points(box: list[int]) -> tuple[float, float, float, float] | None:
-        if len(box) != 4 or box[0] >= box[2] or box[1] >= box[3]:
-            return None
-        return tuple(v * points_per_pixel for v in box)
-
     try:
         answer = json.loads(raw_text)
         items = [
             PageItem(
                 kind=item["kind"],
-                bbox=to_points(item["box"]),
+                bbox=view.to_page(item["box"]),
                 caption=" ".join(item["caption"].split()),
-                caption_bbox=to_points(item["caption_box"]),
+                caption_bbox=view.to_page(item["caption_box"]),
                 number=item["number"].strip(),
-                continues_previous=item["continues_previous"] and item["kind"] == "table",
+                continued=item["continued"] and item["kind"] == "table",
+                rows=[[" ".join(cell.split()) for cell in row] for row in item["rows"]],
+                notes=" ".join(item["notes"].split()),
             )
             for item in answer["items"]
         ]
-        zoom_bboxes = [to_points(box) for box in answer["zoom_boxes"]]
-        see_neighbours = bool(answer["see_neighbours"])
+        zooms = [
+            Zoom(view.to_page(zoom["box"]), (view.turn + int(zoom["turn"])) % 360, zoom["box"])
+            for zoom in answer["zooms"]
+        ]
+        pages = [int(page_num) for page_num in answer["pages"]]
+        turn = int(answer["turn"])
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         logger.warning("Could not parse a page response: %s", exc)
         return None
     return PageAnswer(
         items=[item for item in items if item.bbox is not None],
         raw_text=raw_text,
-        see_neighbours=see_neighbours,
-        zoom_bboxes=[bbox for bbox in zoom_bboxes if bbox is not None],
+        turn=turn,
+        pages=pages,
+        zooms=[zoom for zoom in zooms if zoom.bbox is not None],
     )

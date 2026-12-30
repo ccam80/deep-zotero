@@ -3,7 +3,7 @@
 You need these answers to test figures and tables offline. The replay in conftest
 sends them through the real request and parsing code.
 
-Record again after you change a prompt, the model or how tables are cropped. A test
+Record again after you change the prompt, the model or how pages are rendered. A test
 raises a KeyError with the request ID if an answer is missing.
 
     .venv/Scripts/python.exe tests/record_vision_fixtures.py

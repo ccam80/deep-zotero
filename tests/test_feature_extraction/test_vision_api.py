@@ -13,7 +13,6 @@ import pytest
 from deep_zotero.feature_extraction.page_vision import PageSpec
 from deep_zotero.feature_extraction.vision_api import (
     VisionAPI,
-    TableVisionSpec,
     _CUSTOM_ID_RE,
     build_custom_id,
 )
@@ -31,346 +30,6 @@ def _make_api(cache: bool = True) -> VisionAPI:
     return api
 
 
-def _make_spec(table_id: str = "5SIZVS65_table_1") -> TableVisionSpec:
-    return TableVisionSpec(
-        table_id=table_id,
-        pdf_path=Path("/fake/paper.pdf"),
-        page_num=1,
-        bbox=(10.0, 20.0, 200.0, 400.0),
-        raw_text="Col1 Col2\nval1 val2",
-        caption="Table 1. Results",
-        garbled=False,
-    )
-
-
-def _valid_json_response() -> str:
-    return json.dumps({
-        "table_label": "Table 1",
-        "caption": "Table 1. Results",
-        "is_incomplete": False,
-        "incomplete_reason": "",
-        "headers": ["Col1", "Col2"],
-        "rows": [["val1", "val2"]],
-        "footnotes": "",
-        "recrop": {"needed": False, "bbox_pct": [0, 0, 100, 100]},
-    })
-
-
-# ---------------------------------------------------------------------------
-# TestPrepareTable
-# ---------------------------------------------------------------------------
-
-class TestPrepareTable:
-
-    def test_returns_list_of_pairs(self):
-        """_prepare_table returns a list with one tuple; second element is 'image/png'."""
-        api = _make_api()
-        spec = _make_spec()
-
-        mock_doc = MagicMock()
-        mock_page = MagicMock()
-        mock_doc.__getitem__ = MagicMock(return_value=mock_page)
-
-        with patch("deep_zotero.feature_extraction.vision_api.pymupdf") as mock_pymupdf, \
-             patch("deep_zotero.feature_extraction.vision_api.render_table_region") as mock_render:
-            mock_pymupdf.open.return_value = mock_doc
-            mock_render.return_value = [(b"fake_png", "image/png")]
-
-            result = api._prepare_table(spec)
-
-        assert len(result) == 1
-        assert result[0][1] == "image/png"
-
-    def test_base64_encoded(self):
-        """First element of each tuple must be valid base64."""
-        api = _make_api()
-        spec = _make_spec()
-
-        mock_doc = MagicMock()
-        mock_page = MagicMock()
-        mock_doc.__getitem__ = MagicMock(return_value=mock_page)
-
-        with patch("deep_zotero.feature_extraction.vision_api.pymupdf") as mock_pymupdf, \
-             patch("deep_zotero.feature_extraction.vision_api.render_table_region") as mock_render:
-            mock_pymupdf.open.return_value = mock_doc
-            mock_render.return_value = [(b"fake_png_bytes", "image/png")]
-
-            result = api._prepare_table(spec)
-
-        # Must not raise
-        decoded = base64.b64decode(result[0][0])
-        assert decoded == b"fake_png_bytes"
-
-    def test_multi_strip(self):
-        """When render_table_region returns 2 strips, _prepare_table returns 2 tuples."""
-        api = _make_api()
-        spec = _make_spec()
-
-        mock_doc = MagicMock()
-        mock_page = MagicMock()
-        mock_doc.__getitem__ = MagicMock(return_value=mock_page)
-
-        with patch("deep_zotero.feature_extraction.vision_api.pymupdf") as mock_pymupdf, \
-             patch("deep_zotero.feature_extraction.vision_api.render_table_region") as mock_render:
-            mock_pymupdf.open.return_value = mock_doc
-            mock_render.return_value = [
-                (b"strip1", "image/png"),
-                (b"strip2", "image/png"),
-            ]
-
-            result = api._prepare_table(spec)
-
-        assert len(result) == 2
-        assert result[0][1] == "image/png"
-        assert result[1][1] == "image/png"
-        # Both must be valid base64
-        assert base64.b64decode(result[0][0]) == b"strip1"
-        assert base64.b64decode(result[1][0]) == b"strip2"
-
-    def test_document_closed(self):
-        """PDF document's .close() must be called exactly once, even if rendering raises."""
-        api = _make_api()
-        spec = _make_spec()
-
-        mock_doc = MagicMock()
-        mock_page = MagicMock()
-        mock_doc.__getitem__ = MagicMock(return_value=mock_page)
-
-        with patch("deep_zotero.feature_extraction.vision_api.pymupdf") as mock_pymupdf, \
-             patch("deep_zotero.feature_extraction.vision_api.render_table_region") as mock_render:
-            mock_pymupdf.open.return_value = mock_doc
-            mock_render.return_value = [(b"data", "image/png")]
-
-            api._prepare_table(spec)
-
-        mock_doc.close.assert_called_once()
-
-    def test_document_closed_on_render_error(self):
-        """PDF document's .close() must be called even when render_table_region raises."""
-        api = _make_api()
-        spec = _make_spec()
-
-        mock_doc = MagicMock()
-        mock_page = MagicMock()
-        mock_doc.__getitem__ = MagicMock(return_value=mock_page)
-
-        with patch("deep_zotero.feature_extraction.vision_api.pymupdf") as mock_pymupdf, \
-             patch("deep_zotero.feature_extraction.vision_api.render_table_region") as mock_render:
-            mock_pymupdf.open.return_value = mock_doc
-            mock_render.side_effect = RuntimeError("render failed")
-
-            with pytest.raises(RuntimeError):
-                api._prepare_table(spec)
-
-        mock_doc.close.assert_called_once()
-
-
-# ---------------------------------------------------------------------------
-# TestBuildRequest
-# ---------------------------------------------------------------------------
-
-class TestBuildRequest:
-
-    def _build(self, spec: TableVisionSpec | None = None,
-               images: list | None = None,
-               cache: bool = True) -> dict:
-        api = _make_api(cache=cache)
-        if spec is None:
-            spec = _make_spec()
-        if images is None:
-            images = [(base64.b64encode(b"img").decode("ascii"), "image/png")]
-        return api._build_request(spec, images)
-
-    def test_custom_id_format(self):
-        """custom_id must be '{table_id}__transcriber'."""
-        spec = _make_spec("5SIZVS65_table_1")
-        request = self._build(spec=spec)
-        assert request["custom_id"] == "5SIZVS65_table_1__transcriber"
-
-    def test_system_prompt_cache_control(self):
-        """With cache=True, system block must have cache_control == {'type': 'ephemeral'}."""
-        request = self._build(cache=True)
-        system = request["params"]["system"]
-        assert len(system) == 1
-        assert system[0]["cache_control"] == {"type": "ephemeral"}
-
-    def test_no_cache_control_when_disabled(self):
-        """With cache=False, system block must not have 'cache_control'."""
-        request = self._build(cache=False)
-        system = request["params"]["system"]
-        assert len(system) == 1
-        assert "cache_control" not in system[0]
-
-    def test_user_content_structure(self):
-        """1 image: user_content has 2 blocks — text first, then image; image has source.type='base64'."""
-        b64 = base64.b64encode(b"img_data").decode("ascii")
-        request = self._build(images=[(b64, "image/png")])
-        user_content = request["params"]["messages"][0]["content"]
-
-        assert len(user_content) == 2
-        assert user_content[0]["type"] == "text"
-        assert user_content[1]["type"] == "image"
-        assert user_content[1]["source"]["type"] == "base64"
-
-    def test_user_content_text_contains_raw_text(self):
-        """The text block must contain the raw_text from the spec."""
-        spec = _make_spec()
-        request = self._build(spec=spec)
-        user_content = request["params"]["messages"][0]["content"]
-        assert spec.raw_text in user_content[0]["text"]
-
-    def test_multi_image_content(self):
-        """2 images: user_content has 3 blocks — 1 text + 2 images in order."""
-        b64a = base64.b64encode(b"img_a").decode("ascii")
-        b64b = base64.b64encode(b"img_b").decode("ascii")
-        request = self._build(images=[(b64a, "image/png"), (b64b, "image/png")])
-        user_content = request["params"]["messages"][0]["content"]
-
-        assert len(user_content) == 3
-        assert user_content[0]["type"] == "text"
-        assert user_content[1]["type"] == "image"
-        assert user_content[1]["source"]["data"] == b64a
-        assert user_content[2]["type"] == "image"
-        assert user_content[2]["source"]["data"] == b64b
-
-    def test_model_matches_init(self):
-        """params.model must match the model passed to __init__."""
-        with patch("deep_zotero.feature_extraction.vision_api.anthropic") as mock_anthropic:
-            mock_anthropic.Anthropic.return_value = MagicMock()
-            api = VisionAPI(api_key="test-key", model="claude-haiku-4-5-20251001")
-        images = [(base64.b64encode(b"img").decode("ascii"), "image/png")]
-        request = api._build_request(_make_spec(), images)
-        assert request["params"]["model"] == api._model
-
-    def test_garbled_warning_in_context(self):
-        """With garbled=True, user content text block must contain 'GARBLED SYMBOL ENCODING'."""
-        spec = TableVisionSpec(
-            table_id="tbl_garbled",
-            pdf_path=Path("/fake/paper.pdf"),
-            page_num=1,
-            bbox=(0.0, 0.0, 100.0, 200.0),
-            raw_text="some garbled text",
-            caption=None,
-            garbled=True,
-        )
-        request = self._build(spec=spec)
-        user_content = request["params"]["messages"][0]["content"]
-        assert "GARBLED SYMBOL ENCODING" in user_content[0]["text"]
-
-
-# ---------------------------------------------------------------------------
-# TestExtractTablesBatch
-# ---------------------------------------------------------------------------
-
-class TestExtractTablesBatch:
-
-    def test_empty_specs(self):
-        """extract_tables_batch([]) must return []."""
-        api = _make_api()
-        result = api.extract_tables_batch([])
-        assert result == []
-
-    def test_successful_extraction(self):
-        """2 specs: returns 2 AgentResponse objects both with parse_success=True."""
-        api = _make_api()
-        spec1 = _make_spec("paper_table_1")
-        spec2 = _make_spec("paper_table_2")
-
-        valid_json = _valid_json_response()
-        submit_results = {
-            "paper_table_1__transcriber": valid_json,
-            "paper_table_2__transcriber": valid_json,
-        }
-
-        with patch.object(api, "_prepare_table", return_value=[(base64.b64encode(b"img").decode("ascii"), "image/png")]), \
-             patch.object(api, "_submit_and_poll", return_value=submit_results):
-            responses = api.extract_tables_batch([spec1, spec2])
-
-        assert len(responses) == 2
-        assert responses[0].parse_success is True
-        assert responses[1].parse_success is True
-        assert responses[0].headers == ["Col1", "Col2"]
-        assert responses[0].rows == [["val1", "val2"]]
-
-    def test_missing_result(self):
-        """When a spec's result is absent, that response has parse_success=False."""
-        api = _make_api()
-        spec1 = _make_spec("paper_table_1")
-        spec2 = _make_spec("paper_table_2")
-
-        submit_results = {
-            "paper_table_1__transcriber": _valid_json_response(),
-            # spec2 is missing
-        }
-
-        with patch.object(api, "_prepare_table", return_value=[(base64.b64encode(b"img").decode("ascii"), "image/png")]), \
-             patch.object(api, "_submit_and_poll", return_value=submit_results):
-            responses = api.extract_tables_batch([spec1, spec2])
-
-        assert len(responses) == 2
-        assert responses[0].parse_success is True
-        assert responses[1].parse_success is False
-        assert responses[1].headers == []
-        assert responses[1].rows == []
-
-    def test_result_order_matches_input(self):
-        """Output order must match input order regardless of dict iteration order."""
-        api = _make_api()
-        spec_a = _make_spec("A")
-        spec_b = _make_spec("B")
-        spec_c = _make_spec("C")
-
-        def make_json(label: str) -> str:
-            return json.dumps({
-                "table_label": label,
-                "caption": f"Table {label}",
-                "is_incomplete": False,
-                "incomplete_reason": "",
-                "headers": [label],
-                "rows": [[label]],
-                "footnotes": "",
-                "recrop": {"needed": False, "bbox_pct": [0, 0, 100, 100]},
-            })
-
-        # Return results in reversed order (C, B, A) as dict
-        submit_results = {
-            "C__transcriber": make_json("C"),
-            "B__transcriber": make_json("B"),
-            "A__transcriber": make_json("A"),
-        }
-
-        with patch.object(api, "_prepare_table", return_value=[(base64.b64encode(b"img").decode("ascii"), "image/png")]), \
-             patch.object(api, "_submit_and_poll", return_value=submit_results):
-            responses = api.extract_tables_batch([spec_a, spec_b, spec_c])
-
-        assert len(responses) == 3
-        # Output must be A, B, C order (matching input)
-        assert responses[0].headers == ["A"]
-        assert responses[1].headers == ["B"]
-        assert responses[2].headers == ["C"]
-
-    def test_calls_prepare_and_build(self):
-        """_prepare_table and _build_request must each be called once for a single spec."""
-        api = _make_api()
-        spec = _make_spec()
-
-        fake_images = [(base64.b64encode(b"img").decode("ascii"), "image/png")]
-        fake_request = {
-            "custom_id": f"{spec.table_id}__transcriber",
-            "params": {"model": "claude-haiku-4-5-20251001", "max_tokens": 4096,
-                       "system": [], "messages": []},
-        }
-
-        with patch.object(api, "_prepare_table", return_value=fake_images) as mock_prepare, \
-             patch.object(api, "_build_request", return_value=fake_request) as mock_build, \
-             patch.object(api, "_submit_and_poll", return_value={
-                 f"{spec.table_id}__transcriber": _valid_json_response()
-             }):
-            api.extract_tables_batch([spec])
-
-        mock_prepare.assert_called_once_with(spec)
-        mock_build.assert_called_once_with(spec, fake_images)
-
 
 # ---------------------------------------------------------------------------
 # custom_id hardening
@@ -378,7 +37,7 @@ class TestExtractTablesBatch:
 
 class TestBuildCustomId:
     def test_plain_ids_pass_through(self):
-        assert build_custom_id("5SIZVS65__p3_t0") == "5SIZVS65__p3_t0__transcriber"
+        assert build_custom_id("5SIZVS65__page3", "turn1") == "5SIZVS65__page3__turn1"
 
     @pytest.mark.parametrize("table_id", [
         "noname1.pdf__p8_t0",          # dot — the Batch API rejects it
@@ -387,28 +46,28 @@ class TestBuildCustomId:
         "a+b=c__p1_t0",                # punctuation
     ])
     def test_illegal_characters_are_sanitised(self, table_id):
-        assert _CUSTOM_ID_RE.match(build_custom_id(table_id))
+        assert _CUSTOM_ID_RE.match(build_custom_id(table_id, "turn1"))
 
     def test_over_long_ids_are_truncated_to_the_limit(self):
-        cid = build_custom_id("x" * 200)
+        cid = build_custom_id("x" * 200, "turn1")
         assert len(cid) == 64
         assert _CUSTOM_ID_RE.match(cid)
 
     def test_distinct_long_ids_do_not_collide(self):
-        a = build_custom_id("y" * 100 + "_a")
-        b = build_custom_id("y" * 100 + "_b")
+        a = build_custom_id("y" * 100 + "_a", "turn1")
+        b = build_custom_id("y" * 100 + "_b", "turn1")
         assert a != b
 
     def test_is_deterministic(self):
-        assert build_custom_id("noname1.pdf__p8_t0") == build_custom_id("noname1.pdf__p8_t0")
+        assert build_custom_id("noname1.pdf__p8", "turn1") == build_custom_id("noname1.pdf__p8", "turn1")
 
     def test_role_is_included(self):
-        assert build_custom_id("t1", "recrop") != build_custom_id("t1", "transcriber")
+        assert build_custom_id("t1", "turn1") != build_custom_id("t1", "turn2")
 
 
 class TestValidateCustomIds:
     def test_accepts_generated_ids(self):
-        reqs = [{"custom_id": build_custom_id(f"doc__p1_t{i}")} for i in range(3)]
+        reqs = [{"custom_id": build_custom_id(f"doc__page{i}", "turn1")} for i in range(3)]
         VisionAPI._validate_custom_ids(reqs)
 
     def test_rejects_illegal_id_naming_the_index(self):
@@ -441,13 +100,13 @@ class TestCostAttribution:
         api = _make_api()
         api._cost_log_path = tmp_path / "costs.json"
 
-        cid = build_custom_id("noname2__p8_t0")
+        cid = build_custom_id("noname2__page8", "turn2")
         usage = MagicMock(input_tokens=10, output_tokens=20,
                           cache_creation_input_tokens=0, cache_read_input_tokens=0)
         message = MagicMock(usage=usage)
         message.content = [
             MagicMock(type="thinking", text="not the answer"),
-            MagicMock(type="text", text=_valid_json_response()),
+            MagicMock(type="text", text="{}"),
         ]
         result = MagicMock(custom_id=cid)
         result.result = MagicMock(type="succeeded", message=message)
@@ -459,8 +118,8 @@ class TestCostAttribution:
             api._poll_batch("batch_1", expected_count=1)
 
         entries = json.loads(api._cost_log_path.read_text(encoding="utf-8"))
-        assert entries[0]["table_id"] == "noname2__p8_t0"
-        assert entries[0]["agent_role"] == "transcriber"
+        assert entries[0]["table_id"] == "noname2__page8"
+        assert entries[0]["agent_role"] == "turn2"
 
 
 class TestSubmitAndPoll:
@@ -497,26 +156,48 @@ class TestSubmitAndPoll:
         assert self._run([]) == ({}, [], [])
 
 
-class TestLocateItems:
+class TestReadPages:
     @pytest.fixture
     def specs(self, tmp_path):
         path = tmp_path / "paper.pdf"
         with pymupdf.open() as doc:
-            for _ in range(2):
-                doc.new_page(width=600, height=800)
+            for n in range(3):
+                doc.new_page(width=600, height=800).insert_text((100, 100), f"Words on page {n + 1}")
             doc.save(str(path))
-        return [PageSpec(f"doc__page{n}", path, n) for n in (1, 2)]
+        return [PageSpec(f"doc__page{n}", path, n) for n in (1, 2, 3)]
 
     @staticmethod
-    def _answer(box=(100, 200, 300, 400), caption="Fig. 1.\nA  plot", neighbours=False, zooms=()):
+    def _answer(box=(100, 200, 300, 400), caption="Fig. 1.\nA  plot", turn=0, pages=(), zooms=(), rows=()):
         return json.dumps({
+            "turn": turn,
             "items": [{
-                "kind": "figure", "box": box, "caption": caption, "caption_box": [],
-                "number": "1", "continues_previous": False,
+                "kind": "table" if rows else "figure", "box": box, "caption": caption,
+                "caption_box": [], "number": "1", "continued": False,
+                "rows": list(rows), "notes": "",
             }],
-            "see_neighbours": neighbours,
-            "zoom_boxes": list(zooms),
+            "pages": list(pages),
+            "zooms": [{"box": box, "turn": turn} for box, turn in zooms],
         })
+
+    @staticmethod
+    def _image(block: dict) -> pymupdf.Pixmap:
+        return pymupdf.Pixmap(base64.b64decode(block["source"]["data"]))
+
+    def _ask(self, specs, *answers):
+        """Return the items read, and the requests of each round after the first.
+
+        Each round gets the next answer. None stands for a round without answers.
+        """
+        api = _make_api()
+        rounds = []
+
+        def submit(requests):
+            rounds.append(list(requests))
+            answer = answers[len(rounds) - 1] if len(rounds) <= len(answers) else None
+            return {r["custom_id"]: answer for r in rounds[-1]} if answer else {}
+
+        with patch.object(api, "_submit_and_poll", submit):
+            return api.read_pages_batch(specs), rounds[1:]
 
     def test_boxes_are_returned_in_page_coordinates(self, specs):
         api = _make_api()
@@ -525,18 +206,31 @@ class TestLocateItems:
             answers = {}
             for request in requests:
                 [image, _text] = request["params"]["messages"][0]["content"]
-                pixmap = pymupdf.Pixmap(base64.b64decode(image["source"]["data"]))
-                box = (0, 0, pixmap.width, pixmap.height)
-                answers[request["custom_id"]] = self._answer(box)
+                pixmap = self._image(image)
+                answers[request["custom_id"]] = self._answer((0, 0, pixmap.width, pixmap.height))
             return answers
 
         with patch.object(api, "_submit_and_poll", submit):
-            located = api.locate_items_batch(specs)
+            read = api.read_pages_batch(specs)
 
-        for [item] in located:
+        for [item] in read:
             assert item.bbox == pytest.approx((0, 0, 600, 800), abs=1)
             assert item.caption == "Fig. 1. A plot"
             assert item.caption_bbox is None
+
+    def test_page_is_sent_with_its_number_and_stored_text(self, specs):
+        _read, [again] = self._ask(specs[1:2], None, self._answer())
+
+        text = again[0]["params"]["messages"][0]["content"][1]["text"]
+        assert "page 2 of 3" in text
+        assert "Words on page 2" in text
+
+    def test_cells_of_a_table_are_returned_as_given(self, specs):
+        rows = [["Group", "Mean"], ["Totals", ""], ["A", "\u22120.5"]]
+        [[table]], _ = self._ask(specs[:1], self._answer(rows=rows))
+
+        assert table.kind == "table"
+        assert table.rows == rows
 
     def test_only_a_failed_page_is_sent_again(self, specs):
         api = _make_api()
@@ -545,65 +239,104 @@ class TestLocateItems:
         def submit(requests):
             requests = list(requests)
             sent.append([r["custom_id"] for r in requests])
-            # Answer the second page only when it is sent again.
+            # Answer the later pages only when they are sent again.
             return {
                 r["custom_id"]: self._answer() if i == 0 else "not JSON"
                 for i, r in enumerate(requests)
             }
 
         with patch.object(api, "_submit_and_poll", submit):
-            located = api.locate_items_batch(specs)
+            read = api.read_pages_batch(specs[:2])
 
         assert [len(ids) for ids in sent] == [2, 1]
-        assert all(located)
+        assert all(read)
 
     def test_page_that_always_fails_is_none(self, specs):
-        api = _make_api()
-        with patch.object(api, "_submit_and_poll", lambda requests: {} if list(requests) else {}):
-            assert api.locate_items_batch(specs) == [None, None]
+        read, _ = self._ask(specs, None)
 
-    def _ask(self, specs, first, second):
-        """Return the located items, and the requests of the second turn."""
-        api = _make_api()
-        turns = []
-
-        def submit(requests):
-            turns.append(list(requests))
-            answer = first if len(turns) == 1 else second
-            return {r["custom_id"]: answer for r in turns[-1]} if answer else {}
-
-        with patch.object(api, "_submit_and_poll", submit):
-            return api.locate_items_batch(specs), turns[1:]
+        assert read == [None, None, None]
 
     def test_clear_page_gets_one_turn(self, specs):
-        _located, later_turns = self._ask(specs, self._answer(), None)
+        _read, later_rounds = self._ask(specs, self._answer())
 
-        assert later_turns == []
+        assert later_rounds == []
 
-    def test_neighbouring_pages_are_sent_when_asked_for(self, specs):
-        located, [requests] = self._ask(
-            specs, self._answer(neighbours=True), self._answer(caption="Fig. 1. Better"),
-        )
+    def test_other_pages_are_sent_when_asked_for(self, specs):
+        first = self._answer(pages=[1, 2, 3, 9])
+        read, [requests] = self._ask(specs[1:2], first, self._answer(caption="Fig. 1. Better"))
 
-        assert [[i.caption for i in items] for items in located] == [["Fig. 1. Better"]] * 2
-        for request, name in zip(requests, ("next", "previous")):
-            question, answer, extra = request["params"]["messages"]
-            assert (question["role"], answer["role"], extra["role"]) == ("user", "assistant", "user")
-            assert answer["content"] == self._answer(neighbours=True)
-            # Expect one neighbour because the document has two pages.
-            assert [c["type"] for c in extra["content"]] == ["text", "image", "text"]
-            assert name in extra["content"][0]["text"]
+        assert [[i.caption for i in items] for items in read] == [["Fig. 1. Better"]]
+        question, answer, extra = requests[0]["params"]["messages"]
+        assert (question["role"], answer["role"], extra["role"]) == ("user", "assistant", "user")
+        assert answer["content"] == first
+        # Expect pages 1 and 3 because the model has page 2 and the document has no page 9.
+        assert [c["type"] for c in extra["content"]] == ["text", "image", "text", "image", "text"]
+        assert ("Page 1" in extra["content"][0]["text"], "Page 3" in extra["content"][2]["text"]) == (True, True)
 
     def test_enlarged_area_has_a_higher_resolution(self, specs):
         box = (100, 200, 500, 400)
-        _located, [requests] = self._ask(specs[:1], self._answer(zooms=[box]), self._answer())
+        _read, [requests] = self._ask(specs[:1], self._answer(zooms=[(box, 0)]), self._answer())
 
-        image = requests[0]["params"]["messages"][2]["content"][1]
-        pixmap = pymupdf.Pixmap(base64.b64decode(image["source"]["data"]))
+        pixmap = self._image(requests[0]["params"]["messages"][2]["content"][1])
         assert pixmap.width > box[2] - box[0]
         assert pixmap.width / pixmap.height == pytest.approx(2, rel=0.05)
 
-    def test_first_answer_is_kept_if_the_second_turn_fails(self, specs):
-        located, _ = self._ask(specs, self._answer(neighbours=True), None)
+    def test_enlarged_area_is_turned_as_asked(self, specs):
+        box = (100, 200, 500, 400)
+        _read, [requests] = self._ask(specs[:1], self._answer(zooms=[(box, 90)]), self._answer())
 
-        assert [[i.caption for i in items] for items in located] == [["Fig. 1. A plot"]] * 2
+        pixmap = self._image(requests[0]["params"]["messages"][2]["content"][1])
+        assert pixmap.height / pixmap.width == pytest.approx(2, rel=0.05)
+
+    def test_model_gets_another_turn_each_time_it_asks_until_the_last(self, specs):
+        asking = self._answer(pages=[2])
+        _read, later_rounds = self._ask(specs[:1], *[asking] * 10)
+
+        n_messages = [len(requests[0]["params"]["messages"]) for requests in later_rounds]
+        assert n_messages == list(range(3, 3 + 2 * len(later_rounds), 2))
+        assert len(later_rounds) < 9
+        last = later_rounds[-1][0]["params"]["messages"][-1]["content"][-1]["text"]
+        assert "last turn" in last
+
+    def test_earlier_answer_is_kept_if_a_later_turn_fails(self, specs):
+        read, _ = self._ask(specs[:1], self._answer(pages=[2]), None)
+
+        assert [[i.caption for i in items] for items in read] == [["Fig. 1. A plot"]]
+
+    def test_sideways_page_is_sent_again_turned(self, tmp_path):
+        path = tmp_path / "sideways.pdf"
+        mark = pymupdf.Rect(100, 300, 160, 340)
+        with pymupdf.open() as doc:
+            doc.new_page(width=600, height=800).draw_rect(mark, color=None, fill=(0, 0, 0))
+            doc.save(str(path))
+        api = _make_api()
+        images = []
+
+        def submit(requests):
+            [request] = requests
+            image = self._image(request["params"]["messages"][0]["content"][0])
+            images.append(image)
+            if len(images) == 1:
+                return {request["custom_id"]: self._answer(turn=90)}
+            # Answer with the box around the dark pixels of the turned image.
+            dark = [
+                (x, y) for x in range(0, image.width, 2) for y in range(0, image.height, 2)
+                if image.pixel(x, y)[0] < 128
+            ]
+            xs, ys = zip(*dark)
+            box = (min(xs), min(ys), max(xs) + 1, max(ys) + 1)
+            return {request["custom_id"]: self._answer(box, turn=90)}
+
+        with patch.object(api, "_submit_and_poll", submit):
+            [[item]] = api.read_pages_batch([PageSpec("doc__page1", path, 1)])
+
+        upright, turned = images
+        assert len(images) == 2
+        assert (turned.width > turned.height) and (upright.height > upright.width)
+        assert item.bbox == pytest.approx(tuple(mark), abs=3)
+
+    def test_first_answer_is_kept_if_the_turned_page_fails(self, specs):
+        read, turned_rounds = self._ask(specs[:1], self._answer(turn=270), None)
+
+        assert turned_rounds
+        assert [[i.caption for i in items] for items in read] == [["Fig. 1. A plot"]]

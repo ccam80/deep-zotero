@@ -7,9 +7,6 @@ from deep_zotero.pdf_processor import (
     _normalize_ligatures,
     SYNTHETIC_CAPTION_PREFIX,
 )
-from deep_zotero.feature_extraction.postprocessors.cell_cleaning import (
-    _looks_numeric,
-)
 from deep_zotero.models import ExtractedTable
 
 
@@ -230,36 +227,3 @@ class TestSyntheticCaptionPrefix:
     def test_prefix_value(self):
         """Ensure the prefix is stable for downstream checks."""
         assert SYNTHETIC_CAPTION_PREFIX == "Uncaptioned "
-# ---- _looks_numeric ----
-
-class TestLooksNumeric:
-
-    def test_plain_integer(self):
-        assert _looks_numeric("42") is True
-
-    def test_decimal(self):
-        assert _looks_numeric("3.14") is True
-
-    def test_leading_dot(self):
-        assert _looks_numeric(".4198") is True
-
-    def test_negative(self):
-        assert _looks_numeric("-3.14") is True
-
-    def test_with_stat_marker(self):
-        assert _looks_numeric("0.4198*") is True
-
-    def test_with_dagger(self):
-        assert _looks_numeric("0.512\u2020") is True
-
-    def test_multi_value(self):
-        assert _looks_numeric(".9931 .1789") is True
-
-    def test_text_not_numeric(self):
-        assert _looks_numeric("hello") is False
-
-    def test_dotfile_not_numeric(self):
-        assert _looks_numeric(".gitignore") is False
-
-    def test_empty(self):
-        assert _looks_numeric("") is False

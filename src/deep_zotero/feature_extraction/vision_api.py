@@ -1,4 +1,4 @@
-"""Access to the vision model: page and table requests, batches and cost logging."""
+"""Access to the vision model: page requests, batches and cost logging."""
 
 from __future__ import annotations
 
@@ -22,16 +22,11 @@ from .page_vision import (
     PageAnswer,
     PageItem,
     PageSpec,
+    PageView,
+    load_page,
     parse_page_response,
     render_page,
     render_zoom,
-)
-from .vision_extract import (
-    AgentResponse,
-    build_common_ctx,
-    parse_agent_response,
-    render_table_region,
-    VISION_FIRST_SYSTEM,
 )
 
 logger = logging.getLogger(__name__)
@@ -39,21 +34,6 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Dataclasses
 # ---------------------------------------------------------------------------
-
-
-@dataclass
-class TableVisionSpec:
-    """Input spec for one table to extract via vision."""
-
-    table_id: str
-    pdf_path: Path
-    page_num: int
-    bbox: tuple[float, float, float, float]
-    raw_text: str
-    caption: str | None = None
-    garbled: bool = False
-    rotation: int = 0  # clockwise degrees by which to turn the crop, a multiple of 90
-    from_ocr: bool = False
 
 
 @dataclass
@@ -93,7 +73,11 @@ _BATCH_PRICE_FACTOR = 0.5
 # Leave room for thinking because Anthropic counts it towards this limit.
 _MAX_TOKENS = 64000
 
-# We send at most this many zoomed areas of a page, because of the limit on images in a request.
+# The model answers for a page at most this many times, the last time without asking for more.
+_MAX_TURNS = 3
+
+# We send at most this many other pages and zoomed areas in a turn, to limit its cost.
+_MAX_EXTRA_PAGES = 4
 _MAX_ZOOMS = 8
 
 # The Batch API accepts at most this many requests in a batch.
@@ -127,7 +111,7 @@ _CUSTOM_ID_MAX = 64
 _ILLEGAL_CUSTOM_ID_CHARS_RE = re.compile(r"[^a-zA-Z0-9_-]")
 
 
-def build_custom_id(table_id: str, role: str = "transcriber") -> str:
+def build_custom_id(table_id: str, role: str) -> str:
     """Build a Batch API custom_id satisfying ^[a-zA-Z0-9_-]{1,64}$.
 
     Illegal characters are replaced and over-long ids are truncated with a hash
@@ -139,6 +123,11 @@ def build_custom_id(table_id: str, role: str = "transcriber") -> str:
         digest = hashlib.sha1(safe.encode("utf-8")).hexdigest()[:8]
         safe = f"{safe[: _CUSTOM_ID_MAX - 9]}-{digest}"
     return safe
+
+
+def _role(turn: int, page_turn: int) -> str:
+    """Return the role of a page request, for its ID and for the cost log."""
+    return f"turn{turn}" + (f"r{page_turn}" if page_turn else "")
 
 
 def _append_cost_entries(path: Path, new_entries: list[CostEntry]) -> None:
@@ -168,7 +157,7 @@ def _image_block(image: pymupdf.Pixmap) -> dict:
 
 
 class VisionAPI:
-    """API access layer for vision table extraction with cost logging.
+    """API access layer for reading figures and tables from pages, with cost logging.
 
     Parameters
     ----------
@@ -362,14 +351,15 @@ class VisionAPI:
         return results
 
     # ------------------------------------------------------------------
-    # Locating figures and tables
+    # Reading figures and tables
     # ------------------------------------------------------------------
 
     def _build_page_requests(
         self,
         specs: list[PageSpec],
-        points_per_pixel: dict[str, float],
-        answers: dict[str, PageAnswer] | None = None,
+        views: dict[str, PageView],
+        earlier: dict[str, list[PageAnswer]],
+        turns: dict[str, int],
     ) -> Iterator[dict]:
         """Yield the batch request for each page.
 
@@ -377,10 +367,13 @@ class VisionAPI:
         ----------
         specs : list of PageSpec
             Pages to send, with the pages of a document together.
-        points_per_pixel : dict of str to float
-            Dictionary to which to add the scale of each page's image, by page ID.
-        answers : dict of str to PageAnswer, optional
-            First answers by page ID. Pass them to send the images that the model asked for.
+        views : dict of str to PageView
+            Dictionary to which to add the view of each page's image, by page ID.
+        earlier : dict of str to list of PageAnswer
+            Earlier answers for each page, by page ID. Each one is sent back with the
+            images that the model asked for in it.
+        turns : dict of str to int
+            Clockwise degrees by which to turn the image of a page, by page ID.
 
         Yields
         ------
@@ -394,29 +387,38 @@ class VisionAPI:
                     if doc is not None:
                         doc.close()
                     doc = pymupdf.open(str(spec.pdf_path))
+                answers = earlier.get(spec.page_id, [])
                 try:
-                    image, scale = render_page(doc[spec.page_num - 1])
+                    page = load_page(doc, spec.page_num)
+                    image, view = render_page(page, turns.get(spec.page_id, 0))
+                    text = page.get_text("text").strip()
                     content = [
                         # Refuse a resized image because its coordinates would not match.
                         {**_image_block(image), "transformations": {"oversized_image": "error"}},
                         {
                             "type": "text",
-                            "text": f"The page image is {image.width} x {image.height} pixels.",
+                            "text": (
+                                f"This is page {spec.page_num} of {len(doc)}. "
+                                f"The page image is {image.width} x {image.height} pixels.\n\n"
+                                + (f"Stored text of the page:\n\n{text}" if text
+                                   else "The PDF file stores no text for this page.")
+                            ),
                         },
                     ]
                     messages = [{"role": "user", "content": content}]
-                    if answers is not None:
-                        answer = answers[spec.page_id]
+                    for answer in answers:
                         messages += [
                             {"role": "assistant", "content": answer.raw_text},
-                            {"role": "user", "content": self._build_extra_images(doc, spec, answer, scale)},
+                            {"role": "user", "content": self._build_extra_images(
+                                doc, spec, answer, is_last=len(answers) + 1 == _MAX_TURNS,
+                            )},
                         ]
                 except Exception as exc:
                     logger.warning("Could not render page %d of %s: %s", spec.page_num, doc.name, exc)
                     continue
-                points_per_pixel[spec.page_id] = scale
+                views[spec.page_id] = view
                 yield {
-                    "custom_id": build_custom_id(spec.page_id, "locator" if answers is None else "closer"),
+                    "custom_id": build_custom_id(spec.page_id, _role(len(answers) + 1, view.turn)),
                     "params": {
                         "model": self._model,
                         "max_tokens": _MAX_TOKENS,
@@ -431,7 +433,7 @@ class VisionAPI:
 
     @staticmethod
     def _build_extra_images(
-        doc: pymupdf.Document, spec: PageSpec, answer: PageAnswer, points_per_pixel: float
+        doc: pymupdf.Document, spec: PageSpec, answer: PageAnswer, is_last: bool,
     ) -> list[dict]:
         """Return the images that the model asked for, each after a line of description."""
         content: list[dict] = []
@@ -439,51 +441,58 @@ class VisionAPI:
         def add(text: str, image: pymupdf.Pixmap) -> None:
             content.extend([{"type": "text", "text": text}, _image_block(image)])
 
-        if answer.see_neighbours:
-            for name, page_num in (("previous", spec.page_num - 1), ("next", spec.page_num + 1)):
-                if 1 <= page_num <= len(doc):
-                    add(f"The {name} page:", render_page(doc[page_num - 1])[0])
-        for bbox in answer.zoom_bboxes[:_MAX_ZOOMS]:
-            box = [round(v / points_per_pixel) for v in bbox]
-            add(f"The area {box} of the page image, enlarged:", render_zoom(doc[spec.page_num - 1], bbox))
+        others = [n for n in dict.fromkeys(answer.pages) if 1 <= n <= len(doc) and n != spec.page_num]
+        for page_num in others[:_MAX_EXTRA_PAGES]:
+            add(f"Page {page_num}:", render_page(load_page(doc, page_num))[0])
+        for zoom in answer.zooms[:_MAX_ZOOMS]:
+            add(
+                f"The area {zoom.pixel_box} of the page image, enlarged:",
+                render_zoom(load_page(doc, spec.page_num), zoom),
+            )
         content.append({
             "type": "text",
             "text": (
-                "These are the images you asked for. Correct your answer for the page image where "
-                "you need to, and return all of its figures and tables."
+                f"These are the images you asked for. Return your whole answer for page "
+                f"{spec.page_num} again, corrected where you need to, with its boxes in pixels "
+                "of the first page image."
+                + (" This is your last turn, so ask for nothing more." if is_last else "")
             ),
         })
         return content
 
     def _ask_about_pages(
-        self, specs: list[PageSpec], answers: dict[str, PageAnswer] | None = None
+        self, specs: list[PageSpec], earlier: dict[str, list[PageAnswer]], turns: dict[str, int],
     ) -> dict[str, PageAnswer]:
         """Return the usable answers for some pages, by page ID, with one retry for a failed page."""
-        role = "locator" if answers is None else "closer"
         usable: dict[str, PageAnswer] = {}
         for _attempt in range(2):
             missing = [spec for spec in specs if spec.page_id not in usable]
             if not missing:
                 break
-            scales: dict[str, float] = {}
-            raw = self._submit_and_poll(self._build_page_requests(missing, scales, answers))
+            views: dict[str, PageView] = {}
+            raw = self._submit_and_poll(self._build_page_requests(missing, views, earlier, turns))
             for spec in missing:
+                if spec.page_id not in views:
+                    continue
+                view = views[spec.page_id]
+                role = _role(len(earlier.get(spec.page_id, [])) + 1, view.turn)
                 text = raw.get(build_custom_id(spec.page_id, role))
-                answer = parse_page_response(text, scales[spec.page_id]) if text is not None else None
+                answer = parse_page_response(text, view) if text is not None else None
                 if answer is not None:
                     usable[spec.page_id] = answer
         return usable
 
-    def locate_items_batch(self, specs: list[PageSpec]) -> list[list[PageItem] | None]:
-        """Locate the figures and tables on pages.
+    def read_pages_batch(self, specs: list[PageSpec]) -> list[list[PageItem] | None]:
+        """Read the figures and tables on pages.
 
-        Give the model a second turn for each page on which it asks to see the
-        neighbouring pages or an enlarged area.
+        Ask again, with the page turned, for each page that the model reports as sideways.
+        Then give the model another turn for each page on which it asks to see other pages
+        or an enlarged area, up to ``_MAX_TURNS`` turns.
 
         Parameters
         ----------
         specs : list of PageSpec
-            Pages to search, with the pages of a document together.
+            Pages to read, with the pages of a document together.
 
         Returns
         -------
@@ -491,134 +500,26 @@ class VisionAPI:
             Figures and tables on each page, in the order of ``specs``, or None for a page
             without a usable answer.
         """
-        answers = self._ask_about_pages(specs)
-        unsure = [s for s in specs if s.page_id in answers and answers[s.page_id].needs_more]
-        if unsure:
-            logger.info("Vision: %d pages need a closer look", len(unsure))
-            answers.update(self._ask_about_pages(unsure, answers))
-        return [answers[s.page_id].items if s.page_id in answers else None for s in specs]
+        new = self._ask_about_pages(specs, {}, {})
+        turns = {s.page_id: new[s.page_id].turn for s in specs if s.page_id in new and new[s.page_id].turn}
+        if turns:
+            logger.info("Vision: %d pages are sideways", len(turns))
+            turned = self._ask_about_pages([s for s in specs if s.page_id in turns], {}, turns)
+            # A page without an answer for its turned image keeps the answer for its first image.
+            for page_id in set(turns) - set(turned):
+                del turns[page_id]
+            new.update(turned)
 
-    # ------------------------------------------------------------------
-    # Table rendering
-    # ------------------------------------------------------------------
-
-    def _prepare_table(
-        self, spec: TableVisionSpec,
-    ) -> list[tuple[str, str]]:
-        """Render PNG(s) for a table spec.
-
-        Opens the PDF, renders the crop region (possibly as multiple
-        overlapping strips for tall tables), and base64-encodes each image.
-
-        Returns list of (base64_string, media_type) pairs.
-        """
-        doc = pymupdf.open(str(spec.pdf_path))
-        try:
-            page = doc[spec.page_num - 1]
-            strips = render_table_region(page, spec.bbox, rotation=spec.rotation)
-            return [
-                (base64.b64encode(png_bytes).decode("ascii"), media_type)
-                for png_bytes, media_type in strips
-            ]
-        finally:
-            doc.close()
-
-    # ------------------------------------------------------------------
-    # Request building
-    # ------------------------------------------------------------------
-
-    def _build_request(
-        self,
-        spec: TableVisionSpec,
-        images: list[tuple[str, str]],
-    ) -> dict:
-        """Build one Anthropic batch request dict.
-
-        Args:
-            spec: Table vision spec (provides raw_text, caption, garbled, table_id).
-            images: Pre-rendered images as (base64_string, media_type) pairs.
-
-        Returns:
-            Batch request dict with custom_id, params (model, max_tokens,
-            system, messages).
-        """
-        ctx = build_common_ctx(spec.raw_text, spec.caption, spec.garbled, spec.from_ocr)
-
-        user_content: list[dict] = [{"type": "text", "text": ctx}]
-        for b64, media_type in images:
-            user_content.append({
-                "type": "image",
-                "source": {
-                    "type": "base64",
-                    "media_type": media_type,
-                    "data": b64,
-                },
-            })
-
-        system_blocks: list[dict] = [
-            {"type": "text", "text": VISION_FIRST_SYSTEM},
-        ]
-        if self._cache:
-            system_blocks[0]["cache_control"] = {"type": "ephemeral"}
-
-        return {
-            "custom_id": build_custom_id(spec.table_id, "transcriber"),
-            "params": {
-                "model": self._model,
-                "max_tokens": _MAX_TOKENS,
-                "system": system_blocks,
-                "messages": [{"role": "user", "content": user_content}],
-            },
-        }
-
-    # ------------------------------------------------------------------
-    # Main entry point
-    # ------------------------------------------------------------------
-
-    def extract_tables_batch(
-        self,
-        specs: list[TableVisionSpec],
-    ) -> list[AgentResponse]:
-        """Extract tables via the Anthropic Batch API.
-
-        Renders each table as PNG(s), builds batch requests with
-        VISION_FIRST_SYSTEM prompt, submits a single batch, polls
-        until complete, and parses responses.
-
-        Re-crop is NOT handled here. If any response has
-        recrop_needed=True, the caller should compute a new crop
-        and call this method again with updated specs.
-
-        Args:
-            specs: Table vision specs to extract.
-
-        Returns:
-            AgentResponse per spec, in the same order as input.
-            Failed/missing batch results return AgentResponse with
-            parse_success=False.
-        """
-        if not specs:
-            return []
-
-        requests: list[dict] = []
-        for spec in specs:
-            images = self._prepare_table(spec)
-            requests.append(self._build_request(spec, images))
-
-        results = self._submit_and_poll(requests)
-
-        responses: list[AgentResponse] = []
-        for spec in specs:
-            raw_text = results.get(build_custom_id(spec.table_id, "transcriber"))
-            if raw_text is not None:
-                responses.append(parse_agent_response(raw_text, "transcriber"))
-            else:
-                responses.append(AgentResponse(
-                    headers=[], rows=[], footnotes="",
-                    table_label=None, caption="",
-                    is_incomplete=False, incomplete_reason="",
-                    raw_shape=(0, 0), parse_success=False,
-                    raw_response="",
-                    recrop_needed=False, recrop_bbox_pct=None,
-                ))
-        return responses
+        answers: dict[str, list[PageAnswer]] = {}
+        asking = specs
+        for turn in range(1, _MAX_TURNS + 1):
+            if turn > 1:
+                logger.info("Vision: %d pages asked to see more (turn %d)", len(asking), turn)
+                new = self._ask_about_pages(asking, answers, turns)
+            for page_id, answer in new.items():
+                answers.setdefault(page_id, []).append(answer)
+            # A page without a new answer keeps its last one.
+            asking = [s for s in asking if s.page_id in new and new[s.page_id].needs_more]
+            if not asking:
+                break
+        return [answers[s.page_id][-1].items if s.page_id in answers else None for s in specs]

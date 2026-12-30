@@ -7,7 +7,6 @@ from dataclasses import dataclass
 import numpy as np
 import pymupdf
 
-from .vision_extract import rotated_size, to_page_rect
 
 _INK_DPI = 100
 _INK_LEVEL = 160
@@ -26,6 +25,40 @@ _READ_DPI = 400
 _MAX_EDGE_LINE_HEIGHT = 24.0
 _PADDING = 4.0
 _MARGIN = 36.0
+
+
+def rotated_size(
+    bbox: tuple[float, float, float, float], rotation: int,
+) -> tuple[float, float]:
+    """Return the width and height of a region after you turn it by `rotation` degrees."""
+    x0, y0, x1, y1 = bbox
+    return (y1 - y0, x1 - x0) if rotation % 180 else (x1 - x0, y1 - y0)
+
+
+def to_page_rect(
+    rect: tuple[float, float, float, float],
+    region: tuple[float, float, float, float],
+    rotation: int,
+) -> tuple[float, float, float, float]:
+    """Convert a box in a turned region to page coordinates.
+
+    Parameters
+    ----------
+    rect : tuple of float
+        Box measured from the top left corner of the turned region.
+    region : tuple of float
+        Region in page coordinates.
+    rotation : int
+        Clockwise degrees by which the region is turned, a multiple of 90.
+
+    Returns
+    -------
+    tuple of float
+        Box in page coordinates.
+    """
+    turn = pymupdf.Matrix(rotation)
+    corner = (pymupdf.Rect(region) * turn).tl
+    return tuple((pymupdf.Rect(rect) + (*corner, *corner)) * ~turn)
 
 
 @dataclass(frozen=True)
