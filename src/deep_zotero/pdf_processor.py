@@ -92,8 +92,8 @@ class _CropInfo:
     caption_text: str
     crop_bbox: tuple[float, float, float, float]
     rotation: int = 0            # clockwise degrees by which to turn the crop
-    raw_text: str | None = None  # OCR text of the crop, or None if its text is not from OCR
-    from_layout: bool = False    # True if only the layout step found the table
+    raw_text: str | None = None  # OCR text of the crop, or None if we did not use OCR
+    from_layout: bool = False    # True if we know of the table only from the layout step
     text_boxes: list["_TextBox"] = field(default_factory=list)
 
 
@@ -435,7 +435,7 @@ def _ocr_unless_text_layer(
 def _find_page_captions(
     page: "pymupdf.Page", chunk: dict, region: SidewaysRegion | None, from_ocr: bool
 ) -> list[DetectedCaption]:
-    """Find the captions on a page, outside its sideways region.
+    """Return the captions on a page that are outside its sideways region.
 
     Parameters
     ----------
@@ -446,7 +446,7 @@ def _find_page_captions(
     region : SidewaysRegion or None
         Sideways region of the page.
     from_ocr : bool
-        True if the page's text is from OCR.
+        True if you read the page's text with OCR.
 
     Returns
     -------
@@ -483,7 +483,7 @@ def _collect_crops(
     region : SidewaysRegion or None
         Sideways region of the page.
     from_ocr : bool
-        True if the page's text is from OCR.
+        True if you read the page's text with OCR.
 
     Returns
     -------
@@ -501,7 +501,7 @@ def _collect_crops(
             page_num=pnum,
             caption_text=crop.caption,
             crop_bbox=crop.bbox,
-            # Keep the OCR text here because you do not find it in the PDF file.
+            # Keep the OCR text here because we cannot read it from the PDF file later.
             raw_text=page.get_text("text", clip=pymupdf.Rect(crop.bbox)) if from_ocr else None,
             text_boxes=_text_boxes_in_crop(chunk, crop.bbox),
             from_layout=crop.from_layout,
@@ -657,7 +657,7 @@ def extract_document(
 
         _restore_blank_pages(pdf_path, page_chunks, kwargs)
 
-        # Search this copy of the document because only this one has the OCR text.
+        # Search this copy of the document because we add the OCR text only to this one.
         page_captions = [
             _find_page_captions(source[i], chunk, sideways.get(i), i in ocr_pages)
             for i, chunk in enumerate(page_chunks)
@@ -729,7 +729,7 @@ def extract_document(
                     break
 
         all_captions_on_page = page_captions[pnum - 1]
-        # Skip pages without captions because the layout step can take references for a table.
+        # Skip these pages because the layout step can mistake a reference list for a table.
         is_sideways = pnum - 1 in sideways
         if page_label == "references" and not all_captions_on_page and not is_sideways:
             continue
@@ -1108,7 +1108,7 @@ def resolve_pending_vision(
                     b2_mapping.append((doc_key, local_idx, "recrop"))
                     continue
 
-                # Accept what we read from a layout box unless we failed to parse it.
+                # Retry a layout crop only when we could not parse the response.
                 if crop_info.from_layout and resp.parse_success:
                     continue
 
@@ -1122,7 +1122,8 @@ def resolve_pending_vision(
                     needs_fullpage = True
 
                 if needs_fullpage:
-                    # Repeat a layout crop because we could read another table on the full page.
+                    # Resend a layout crop as it is, because without a caption the model
+                    # could transcribe a different table from the full page.
                     rect = pymupdf.Rect(crop_info.crop_bbox if crop_info.from_layout else page.rect)
                     b2_specs.append(_vision_spec(
                         doc, pending.pdf_path, crop_info,
@@ -1231,8 +1232,8 @@ def resolve_pending_vision(
         doc = pymupdf.open(str(pending.pdf_path))
         try:
             if tables:
-                # Skip sideways tables because the text above them is the running head, and
-                # tables from the layout step because their crops include the title.
+                # Skip sideways tables, which have the running head above them, and layout
+                # tables, whose titles we include in their crops.
                 skip = {
                     (c.page_num, tuple(c.crop_bbox))
                     for c in pending.crop_infos if c.rotation or c.from_layout
@@ -1252,7 +1253,7 @@ def resolve_pending_vision(
                         )
 
                 # Figure-table overlap detection
-                # Keep tables from the layout step because it tells them apart from pictures.
+                # Leave out layout tables because the layout step has separate boxes for pictures.
                 from_layout = {
                     (c.page_num, tuple(c.crop_bbox)) for c in pending.crop_infos if c.from_layout
                 }

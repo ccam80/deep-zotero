@@ -49,13 +49,13 @@ def test_crop_ends_at_the_next_caption(following):
 
 
 def test_figure_captions_get_no_crop():
-    """Check that a figure caption alone gives no crop."""
+    """Check that you get no crop for a figure caption alone."""
     assert not _plan([_caption("Figure 1", 200)])
 
 
 @pytest.mark.parametrize("with_boxes", [True, False])
 def test_level_captions_get_one_column_each(with_boxes):
-    """Check that captions side by side each get a crop of their own column."""
+    """Check that you get one crop per column for captions side by side."""
     captions = [_caption("Table 1", 100, _LEFT), _caption("Table 2", 100, _RIGHT)]
     boxes = [_table(120, 300, _LEFT), _table(120, 300, _RIGHT)] if with_boxes else []
     crops = _plan(captions, *boxes)
@@ -73,7 +73,7 @@ def test_caption_in_the_other_column_does_not_end_a_crop():
 
 
 def test_wide_table_with_a_short_caption_ends_at_the_next_caption():
-    """Check that a wide table keeps its width above a caption in the other column."""
+    """Check that you crop a wide table at full width above a caption in the other column."""
     captions = [_caption("Table 1", 100, (50, 90)), _caption("Figure 1", 500, _RIGHT)]
     crops = _plan(captions, _table(120, 400, _WIDE))
     assert crops["Table 1"].bbox == (0, 100, 600, 500)
@@ -89,7 +89,7 @@ def test_captions_below_their_tables():
 
 
 def test_caption_below_a_table_is_cropped_in_full():
-    """Check that you include the lines of a caption that are only in its layout box."""
+    """Check that you include all of a caption's layout box in the crop."""
     [crop] = _plan(
         [_caption("Table 1", 210)], _table(100, 200), ("caption", 208, 230, _WIDE, "Table 1"),
     ).values()
@@ -97,7 +97,7 @@ def test_caption_below_a_table_is_cropped_in_full():
 
 
 def test_table_continued_from_the_last_page_leaves_the_next_caption_alone():
-    """Check that a table at the top of a page does not take the caption of the table below."""
+    """Check that you match a caption to the table below it when there is one on each side."""
     crops = _plan([_caption("Table 2", 210)], _table(100, 200), _table(230, 400))
 
     assert crops["Table 2"].bbox[1] == 210

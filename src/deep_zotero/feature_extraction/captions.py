@@ -21,7 +21,7 @@ _NUM_GROUP = (
     r"|[A-Z]{1,2}\.?\d+(?:\.\d+)*(?-i:[A-Z])?)"
 )
 
-# Characters that separate a caption's number from its title.
+# Match the character between a caption's number and its title.
 _SEPARATOR = r"[.:(|\u2014\u2013-]"
 
 # ---------------------------------------------------------------------------
@@ -217,11 +217,10 @@ def _scan_lines_for_caption(
     caption_boxes: Sequence = (),
     from_ocr: bool = False,
 ) -> int | None:
-    """Find a caption that starts after the first line of a block.
+    """Return the line on which a caption starts, after the first line of a block.
 
-    Look for a caption in the first five lines. After them, accept only a line that
-    follows a blank line, or that is in a caption box from the layout step. Accept any line
-    of OCR text because Tesseract merges captions into the text around them.
+    Search the first five lines, the lines after a blank line, and the lines in a caption
+    box. Search every line of OCR text.
 
     Parameters
     ----------
@@ -232,7 +231,7 @@ def _scan_lines_for_caption(
     caption_boxes : sequence of tuple of float
         Caption boxes from the layout step, in page coordinates.
     from_ocr : bool
-        True if the text is from OCR.
+        True if you read the text with OCR.
 
     Returns
     -------
@@ -243,6 +242,7 @@ def _scan_lines_for_caption(
     for i, line in enumerate(lines[1:], start=1):
         check_line = _SUPP_PREFIX_RE.sub("", _line_text(line))
         in_caption_box = "bbox" in line and _is_in_any(line["bbox"], caption_boxes)
+        # Search all OCR text because Tesseract merges captions into the text around them.
         is_anywhere = from_ocr or in_caption_box or not _line_text(lines[i - 1])
         if i >= 5 and not is_anywhere:
             continue
@@ -306,16 +306,16 @@ def find_all_captions(
 
     Scans page text blocks for caption patterns. Uses relaxed regex with
     font-change confirmation (3 structural signals: font change, label on
-    own line, bold block), or a caption box from the layout step. Also accepts
-    a table label followed by a capital letter, so check that each table
-    caption has a table.
+    own line, bold block), or a caption box from the layout step. Accepts a
+    table label before a capital letter without these signals, so check that
+    each table caption has a table.
 
     Args:
         page: A pymupdf Page object.
         include_figures: Whether to look for figure captions.
         include_tables: Whether to look for table captions.
         caption_boxes: Caption boxes from the layout step, in page coordinates.
-        from_ocr: Whether the page's text is from OCR.
+        from_ocr: Whether you read the page's text with OCR.
 
     Returns:
         All detected captions sorted by y-position (top to bottom).

@@ -34,7 +34,7 @@ class AgentResponse:
     raw_response: str              # Original response text (for debug DB)
     recrop_needed: bool            # Model requests a tighter crop
     recrop_bbox_pct: list[float] | None  # [x0, y0, x1, y1] 0-100 pct
-    is_table: bool = True          # False if the model finds no table in the crop
+    is_table: bool = True          # False if the model saw no table in the crop
 
 
 # ---------------------------------------------------------------------------

@@ -206,7 +206,7 @@ class TestParseAgentResponse:
 
     @pytest.mark.parametrize("field, expected", [({}, True), ({"is_table": False}, False)])
     def test_denial_is_read_and_optional(self, field, expected):
-        """Check that a response without the field still counts as a table."""
+        """Check that you get a table from a response without the field."""
         raw = json.dumps({"headers": [], "rows": [], **field})
         assert parse_agent_response(raw, "test").is_table is expected
 

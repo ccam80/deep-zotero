@@ -1,4 +1,4 @@
-"""Tests for the tables that extraction sends to the vision model, and for its denials."""
+"""Tests for the crops sent to the vision model and for the crops it rejects."""
 import pymupdf
 import pytest
 
@@ -66,7 +66,7 @@ def test_captioned_table_after_the_main_text_is_sent(tmp_path, heading):
 
 
 class _FakeVision:
-    """Vision API that returns the given batches of responses in turn."""
+    """Return the given batches of responses in turn, in place of the vision API."""
 
     def __init__(self, *batches):
         self.batches = list(batches)
@@ -109,7 +109,7 @@ def _resolve(tmp_path, api, **crop):
     {"caption_text": "", "from_layout": True},
 ])
 def test_denied_crop_gives_no_table_and_no_retry(tmp_path, crop):
-    """Check that a denial is final and leaves the page text alone."""
+    """Check that you get no table, no retry and the same page text for a rejected crop."""
     api = _FakeVision([_response(is_table=False)])
     ext = _resolve(tmp_path, api, **crop)
 

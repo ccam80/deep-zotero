@@ -13,23 +13,23 @@ logger = logging.getLogger(__name__)
 
 Box = tuple[float, float, float, float]
 
-# Layout classes that can hold the title or the notes of a table next to them.
+# Look for the title and the notes of a table in these layout classes.
 _TEXT_CLASSES = {"caption", "title", "section-header", "text", "list-item", "footnote"}
 _TITLE_CLASSES = {"caption", "title", "section-header"}
 
 
 @dataclass(frozen=True)
 class TableCrop:
-    """Part of a page that may hold a table.
+    """Store a part of a page in which to look for a table.
 
     Parameters
     ----------
     bbox : tuple of float
         Crop in page coordinates.
     caption : str
-        Caption or title of the table, or an empty string if it has none.
+        Caption or title of the table, or an empty string if you found none.
     from_layout : bool
-        True if only the layout step found the table.
+        True if you know of the table only from the layout step.
     """
 
     bbox: Box
@@ -54,8 +54,7 @@ def plan_table_crops(
     chunk : dict
         pymupdf4llm chunk of the page, with its layout boxes.
     from_ocr : bool
-        True if the page's text is from OCR. The layout step often finds no table box
-        on such a page, so also include the area above a caption without one.
+        True to include the area above each caption that has no table box.
 
     Returns
     -------
@@ -89,7 +88,7 @@ def plan_table_crops(
             caption = below[table]
             bbox = _union(table, caption.bbox)
             for box in chunk["page_boxes"]:
-                # Add the layout box of the caption because PyMuPDF can split off its last lines.
+                # Add the layout box because PyMuPDF can split a caption into several blocks.
                 full = tuple(box["bbox"])
                 if (
                     box.get("class") in _TEXT_CLASSES
@@ -112,7 +111,7 @@ def _table_boxes(chunk: dict) -> list[Box]:
             continue
         start, end = box.get("pos") or (0, 0)
         rows = [line for line in text[start:end].splitlines() if line.startswith("|")]
-        # Expect two lines, the header and its rule, from a grid of one cell.
+        # Skip a grid with one cell, which pymupdf4llm writes as a header and its rule.
         if len(rows) == 2 and rows[0].rstrip().count("|") == 2:
             continue
         tables.add(tuple(box["bbox"]))
@@ -125,8 +124,8 @@ def _pair_tables(
 ) -> tuple[dict[Box, DetectedCaption], dict[Box, DetectedCaption]]:
     """Match table boxes to the table captions above and below them.
 
-    Prefer the caption above a table. Use the caption directly below it only if that
-    leaves no later table without a caption.
+    Match a table to the caption directly below it only if it has none above it and
+    you can still match the next table.
 
     Parameters
     ----------
@@ -194,7 +193,7 @@ def _caption_crop(
         Crop in page coordinates, or None if there is no space below the caption.
     """
     def extent(cap: DetectedCaption) -> Box:
-        # Add the first table because a short caption can belong to a wide table.
+        # Add the table because we need its width when the caption is short.
         table = next((t for t, c in above.items() if c is cap), None)
         return _union(cap.bbox, table) if table else cap.bbox
 
