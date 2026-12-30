@@ -1,149 +1,52 @@
-"""Extraction completeness tests — verify nothing is missed."""
+"""Tests for the counts and grade of an extraction."""
+import pytest
+
+from deep_zotero.models import ExtractedTable, ExtractionCompleteness
+from deep_zotero.pdf_processor import _compute_completeness
+
+PAPERS = ["noname1.pdf", "noname2.pdf", "noname3.pdf"]
 
 
-def test_noname1_no_missing_figures(extracted_papers):
-    ex = extracted_papers["noname1.pdf"]
-    assert ex.completeness is not None
-    assert ex.completeness.figures_missing == 0, (
-        f"noname1: {ex.completeness.figures_missing} figures missing. "
-        f"Found {ex.completeness.figures_found}, "
-        f"caption blocks found {ex.completeness.figure_captions_found}"
+@pytest.mark.parametrize("name", PAPERS)
+def test_nothing_is_missing_from_the_fixture_papers(extracted_papers, name):
+    found = extracted_papers[name].completeness
+
+    assert found.tables_unread == 0
+    assert found.failed_pages == 0
+    assert found.duplicate_captions == 0
+    assert found.tables_1x1 == 0
+    assert found.sections_identified > 0
+
+
+def _grade(**counts) -> str:
+    fields = dict(
+        text_pages=10, empty_pages=0, ocr_pages=0, figures_found=0, tables_found=0, sections_identified=3,
     )
+    return ExtractionCompleteness(**{**fields, **counts}).grade
 
 
-def test_noname2_no_missing_figures(extracted_papers):
-    ex = extracted_papers["noname2.pdf"]
-    assert ex.completeness is not None
-    assert ex.completeness.figures_missing == 0, (
-        f"noname2: {ex.completeness.figures_missing} figures missing. "
-        f"Found {ex.completeness.figures_found}, "
-        f"caption blocks found {ex.completeness.figure_captions_found}"
-    )
+def test_grade_falls_as_more_is_missing():
+    grades = [_grade(tables_found=10 - n, tables_unread=n) for n in range(11)]
+
+    assert grades == sorted(grades)
+    assert grades[0] < grades[1] < grades[-1]
+    assert [_grade(failed_pages=n) for n in range(11)] == grades
 
 
-def test_noname3_no_missing_figures(extracted_papers):
-    ex = extracted_papers["noname3.pdf"]
-    assert ex.completeness is not None
-    assert ex.completeness.figures_missing == 0, (
-        f"noname3: {ex.completeness.figures_missing} figures missing. "
-        f"Found {ex.completeness.figures_found}, "
-        f"caption blocks found {ex.completeness.figure_captions_found}"
-    )
+def test_document_without_text_has_the_lowest_grade():
+    assert _grade(text_pages=0, empty_pages=10) > _grade(failed_pages=10)
 
 
-def test_noname1_no_missing_tables(extracted_papers):
-    assert extracted_papers["noname1.pdf"].completeness.tables_missing == 0
+def test_document_without_sections_is_not_graded_highest():
+    assert _grade(sections_identified=0) > _grade()
 
 
-def test_noname2_no_missing_tables(extracted_papers):
-    assert extracted_papers["noname2.pdf"].completeness.tables_missing == 0
+def test_continued_tables_are_not_counted_as_duplicate_captions():
+    def table(**fields):
+        return ExtractedTable(1, 0, (0, 0, 1, 1), ["A"], [["1"]], "Table 1. X (continued)", **fields)
 
+    continued = [table(continues_previous=True) for _ in range(2)]
+    repeated = [table() for _ in range(2)]
 
-def test_noname3_no_missing_tables(extracted_papers):
-    assert extracted_papers["noname3.pdf"].completeness.tables_missing == 0
-
-
-def test_noname1_has_sections(extracted_papers):
-    ex = extracted_papers["noname1.pdf"]
-    assert ex.completeness.sections_identified > 0, (
-        "noname1.pdf: no sections identified at all"
-    )
-
-
-def test_noname2_has_sections(extracted_papers):
-    ex = extracted_papers["noname2.pdf"]
-    assert ex.completeness.sections_identified > 0, (
-        "noname2.pdf: no sections identified at all"
-    )
-
-
-def test_noname3_has_sections(extracted_papers):
-    ex = extracted_papers["noname3.pdf"]
-    assert ex.completeness.sections_identified > 0, (
-        "noname3.pdf: no sections identified at all"
-    )
-
-
-def test_noname1_grade(extracted_papers):
-    """noname1 should achieve grade A or B (complete extraction)."""
-    ex = extracted_papers["noname1.pdf"]
-    assert ex.completeness.grade in ("A", "B"), (
-        f"noname1.pdf: grade {ex.completeness.grade}. "
-        f"Completeness: figures_missing={ex.completeness.figures_missing}, "
-        f"tables_missing={ex.completeness.tables_missing}, "
-        f"unknown_sections={ex.completeness.unknown_sections}"
-    )
-
-
-def test_noname2_grade(extracted_papers):
-    """noname2 should achieve grade A or B (complete extraction)."""
-    ex = extracted_papers["noname2.pdf"]
-    assert ex.completeness.grade in ("A", "B"), (
-        f"noname2.pdf: grade {ex.completeness.grade}. "
-        f"Completeness: figures_missing={ex.completeness.figures_missing}, "
-        f"tables_missing={ex.completeness.tables_missing}, "
-        f"unknown_sections={ex.completeness.unknown_sections}"
-    )
-
-
-def test_noname3_grade(extracted_papers):
-    """noname3 should achieve grade A or B (complete extraction)."""
-    ex = extracted_papers["noname3.pdf"]
-    assert ex.completeness.grade in ("A", "B"), (
-        f"noname3.pdf: grade {ex.completeness.grade}. "
-        f"Completeness: figures_missing={ex.completeness.figures_missing}, "
-        f"tables_missing={ex.completeness.tables_missing}, "
-        f"unknown_sections={ex.completeness.unknown_sections}"
-    )
-
-
-# --- Quality signal fields exist and have sane defaults ---
-
-
-def test_quality_fields_exist(extracted_papers):
-    """New quality signal fields must exist on ExtractionCompleteness."""
-    for pdf_name in ("noname1.pdf", "noname2.pdf", "noname3.pdf"):
-        comp = extracted_papers[pdf_name].completeness
-        assert hasattr(comp, "garbled_table_cells")
-        assert hasattr(comp, "interleaved_table_cells")
-        assert hasattr(comp, "encoding_artifact_captions")
-        assert hasattr(comp, "tables_1x1")
-        assert hasattr(comp, "duplicate_captions")
-        assert hasattr(comp, "figure_number_gaps")
-        assert hasattr(comp, "table_number_gaps")
-
-
-def test_noname_papers_no_duplicate_captions(extracted_papers):
-    """Fixture papers should have no duplicate captions."""
-    for pdf_name in ("noname1.pdf", "noname2.pdf", "noname3.pdf"):
-        comp = extracted_papers[pdf_name].completeness
-        assert comp.duplicate_captions == 0, (
-            f"{pdf_name}: {comp.duplicate_captions} duplicate captions"
-        )
-
-
-def test_noname_papers_no_figure_gaps(extracted_papers):
-    """Fixture papers should have no gaps in figure numbering."""
-    for pdf_name in ("noname1.pdf", "noname2.pdf", "noname3.pdf"):
-        comp = extracted_papers[pdf_name].completeness
-        assert comp.figure_number_gaps == [], (
-            f"{pdf_name}: figure number gaps: {comp.figure_number_gaps}"
-        )
-
-
-def test_noname_papers_no_table_gaps(extracted_papers):
-    """Fixture papers should have no gaps in table numbering."""
-    for pdf_name in ("noname1.pdf", "noname2.pdf", "noname3.pdf"):
-        comp = extracted_papers[pdf_name].completeness
-        assert comp.table_number_gaps == [], (
-            f"{pdf_name}: table number gaps: {comp.table_number_gaps}"
-        )
-
-
-def test_noname_papers_no_1x1_tables(extracted_papers):
-    """Fixture papers should have no degenerate 1x1 tables."""
-    for pdf_name in ("noname1.pdf", "noname2.pdf", "noname3.pdf"):
-        comp = extracted_papers[pdf_name].completeness
-        assert comp.tables_1x1 == 0, (
-            f"{pdf_name}: {comp.tables_1x1} degenerate 1x1 tables"
-        )
+    assert _compute_completeness([], continued, [], {}).duplicate_captions == 0
+    assert _compute_completeness([], repeated, [], {}).duplicate_captions == 1

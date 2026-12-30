@@ -725,8 +725,6 @@ def _get_table_reference_context(
     window: int,
 ) -> dict:
     """Find text that references a specific table and return with context."""
-    import re
-
     # Get the specific table's metadata
     table_chunk_id = f"{doc_id}_table_{table_page:04d}_{table_index:02d}"
     table_results = store.collection.get(
@@ -765,24 +763,8 @@ def _get_table_reference_context(
             "merged_text": "",
         }
 
-    # Extract table number from caption (e.g., "Table 1: Results" -> "1")
-    table_num_match = re.search(r"Table\s*(\d+|[IVXLCDM]+)", table_caption, re.IGNORECASE)
-    if table_num_match:
-        table_ref = table_num_match.group(0)  # "Table 1" or "Table I"
-    else:
-        # Fallback: search for any table reference near this page
-        table_ref = f"Table"
-
-    # Search text chunks for reference to this table
-    ref_pattern = re.compile(re.escape(table_ref), re.IGNORECASE)
-    matching_chunk_idx = None
-
-    for chunk_id, text, meta in zip(
-        text_results["ids"], text_results["documents"], text_results["metadatas"]
-    ):
-        if ref_pattern.search(text):
-            matching_chunk_idx = meta["chunk_index"]
-            break
+    chunk_index = table_meta.get("chunk_index", -1)
+    matching_chunk_idx = chunk_index if chunk_index >= 0 else None
 
     if matching_chunk_idx is None:
         # No reference found - return table metadata with note

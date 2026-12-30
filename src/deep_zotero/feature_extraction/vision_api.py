@@ -19,10 +19,12 @@ import pymupdf
 from .page_vision import (
     PAGE_SCHEMA,
     PAGE_SYSTEM,
+    PageAnswer,
     PageItem,
     PageSpec,
     parse_page_response,
     render_page,
+    render_zoom,
 )
 from .vision_extract import (
     AgentResponse,
@@ -91,6 +93,9 @@ _BATCH_PRICE_FACTOR = 0.5
 # Leave room for thinking because Anthropic counts it towards this limit.
 _MAX_TOKENS = 64000
 
+# We send at most this many zoomed areas of a page, because of the limit on images in a request.
+_MAX_ZOOMS = 8
+
 # The Batch API accepts at most this many requests in a batch.
 _MAX_BATCH_REQUESTS = 100_000
 
@@ -149,6 +154,12 @@ def _append_cost_entries(path: Path, new_entries: list[CostEntry]) -> None:
         json.dumps(entries, indent=2, ensure_ascii=False),
         encoding="utf-8",
     )
+
+
+def _image_block(image: pymupdf.Pixmap) -> dict:
+    """Return an image as content for a message."""
+    data = base64.b64encode(image.tobytes("png")).decode("ascii")
+    return {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}}
 
 
 # ---------------------------------------------------------------------------
@@ -355,7 +366,10 @@ class VisionAPI:
     # ------------------------------------------------------------------
 
     def _build_page_requests(
-        self, specs: list[PageSpec], points_per_pixel: dict[str, float]
+        self,
+        specs: list[PageSpec],
+        points_per_pixel: dict[str, float],
+        answers: dict[str, PageAnswer] | None = None,
     ) -> Iterator[dict]:
         """Yield the batch request for each page.
 
@@ -365,6 +379,8 @@ class VisionAPI:
             Pages to send, with the pages of a document together.
         points_per_pixel : dict of str to float
             Dictionary to which to add the scale of each page's image, by page ID.
+        answers : dict of str to PageAnswer, optional
+            First answers by page ID, if you are sending the images that they ask for.
 
         Yields
         ------
@@ -380,40 +396,89 @@ class VisionAPI:
                     doc = pymupdf.open(str(spec.pdf_path))
                 try:
                     image, scale = render_page(doc[spec.page_num - 1])
-                    data = base64.b64encode(image.tobytes("png")).decode("ascii")
+                    content = [
+                        # Refuse a resized image because its coordinates would not match.
+                        {**_image_block(image), "transformations": {"oversized_image": "error"}},
+                        {
+                            "type": "text",
+                            "text": f"The page image is {image.width} x {image.height} pixels.",
+                        },
+                    ]
+                    messages = [{"role": "user", "content": content}]
+                    if answers is not None:
+                        answer = answers[spec.page_id]
+                        messages += [
+                            {"role": "assistant", "content": answer.raw_text},
+                            {"role": "user", "content": self._build_extra_images(doc, spec, answer, scale)},
+                        ]
                 except Exception as exc:
                     logger.warning("Could not render page %d of %s: %s", spec.page_num, doc.name, exc)
                     continue
                 points_per_pixel[spec.page_id] = scale
                 yield {
-                    "custom_id": build_custom_id(spec.page_id, "locator"),
+                    "custom_id": build_custom_id(spec.page_id, "locator" if answers is None else "closer"),
                     "params": {
                         "model": self._model,
                         "max_tokens": _MAX_TOKENS,
                         "system": PAGE_SYSTEM,
                         "output_config": {"format": {"type": "json_schema", "schema": PAGE_SCHEMA}},
-                        "messages": [{"role": "user", "content": [
-                            {
-                                "type": "image",
-                                "source": {
-                                    "type": "base64", "media_type": "image/png", "data": data,
-                                },
-                                # Refuse a resized image because its coordinates would not match.
-                                "transformations": {"oversized_image": "error"},
-                            },
-                            {
-                                "type": "text",
-                                "text": f"The image is {image.width} x {image.height} pixels.",
-                            },
-                        ]}],
+                        "messages": messages,
                     },
                 }
         finally:
             if doc is not None:
                 doc.close()
 
+    @staticmethod
+    def _build_extra_images(
+        doc: pymupdf.Document, spec: PageSpec, answer: PageAnswer, points_per_pixel: float
+    ) -> list[dict]:
+        """Return the images that the model asked for, each after a line that describes it."""
+        content: list[dict] = []
+
+        def add(text: str, image: pymupdf.Pixmap) -> None:
+            content.extend([{"type": "text", "text": text}, _image_block(image)])
+
+        if answer.see_neighbours:
+            for name, page_num in (("previous", spec.page_num - 1), ("next", spec.page_num + 1)):
+                if 1 <= page_num <= len(doc):
+                    add(f"The {name} page:", render_page(doc[page_num - 1])[0])
+        for bbox in answer.zoom_bboxes[:_MAX_ZOOMS]:
+            box = [round(v / points_per_pixel) for v in bbox]
+            add(f"The area {box} of the page image, enlarged:", render_zoom(doc[spec.page_num - 1], bbox))
+        content.append({
+            "type": "text",
+            "text": (
+                "These are the images you asked for. Correct your answer for the page image where "
+                "you need to, and return all of its figures and tables."
+            ),
+        })
+        return content
+
+    def _ask_about_pages(
+        self, specs: list[PageSpec], answers: dict[str, PageAnswer] | None = None
+    ) -> dict[str, PageAnswer]:
+        """Return the usable answers for some pages, by page ID, with one retry for a failed page."""
+        role = "locator" if answers is None else "closer"
+        usable: dict[str, PageAnswer] = {}
+        for _attempt in range(2):
+            missing = [spec for spec in specs if spec.page_id not in usable]
+            if not missing:
+                break
+            scales: dict[str, float] = {}
+            raw = self._submit_and_poll(self._build_page_requests(missing, scales, answers))
+            for spec in missing:
+                text = raw.get(build_custom_id(spec.page_id, role))
+                answer = parse_page_response(text, scales[spec.page_id]) if text is not None else None
+                if answer is not None:
+                    usable[spec.page_id] = answer
+        return usable
+
     def locate_items_batch(self, specs: list[PageSpec]) -> list[list[PageItem] | None]:
-        """Locate the figures and tables on pages, with one retry for a failed page.
+        """Locate the figures and tables on pages.
+
+        Give the model a second turn for each page on which it asks to see the
+        neighbouring pages or an enlarged area.
 
         Parameters
         ----------
@@ -426,21 +491,12 @@ class VisionAPI:
             Figures and tables on each page, in the order of ``specs``, or None for a page
             without a usable answer.
         """
-        located: dict[str, list[PageItem]] = {}
-        for _attempt in range(2):
-            missing = [spec for spec in specs if spec.page_id not in located]
-            if not missing:
-                break
-            scales: dict[str, float] = {}
-            answers = self._submit_and_poll(self._build_page_requests(missing, scales))
-            for spec in missing:
-                answer = answers.get(build_custom_id(spec.page_id, "locator"))
-                if answer is None:
-                    continue
-                items = parse_page_response(answer, scales[spec.page_id])
-                if items is not None:
-                    located[spec.page_id] = items
-        return [located.get(spec.page_id) for spec in specs]
+        answers = self._ask_about_pages(specs)
+        unsure = [s for s in specs if s.page_id in answers and answers[s.page_id].needs_more]
+        if unsure:
+            logger.info("Vision: %d pages need a closer look", len(unsure))
+            answers.update(self._ask_about_pages(unsure, answers))
+        return [answers[s.page_id].items if s.page_id in answers else None for s in specs]
 
     # ------------------------------------------------------------------
     # Table rendering

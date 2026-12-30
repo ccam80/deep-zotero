@@ -8,7 +8,7 @@ Semantic search over a Zotero library. PDFs are extracted (text, tables, figures
 - **Tables** — transcribed to structured markdown (headers, rows, footnotes). In the page text you find an extracted table's caption instead of its cells. Install Tesseract to extract tables printed sideways on scanned pages.
 - **Figures** — saved as PNGs, searchable by caption text. Figures without a caption are left out.
 
-The indexer sends an image of every page to Claude Haiku 5.5, which locates the figures and tables and reads their captions. It then sends a close-up of each table to be transcribed. With vision disabled, or without an Anthropic key, you index text only.
+The indexer sends an image of every page to Claude Haiku 5.5, which locates the figures and tables and reads their captions. If the model asks to see more of a page, the indexer sends it the neighbouring pages or an enlarged area. It then sends a close-up of each table to be transcribed. With vision disabled, or without an Anthropic key, you index text only.
 
 ## Requirements
 

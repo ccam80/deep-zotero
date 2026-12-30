@@ -508,10 +508,15 @@ class TestLocateItems:
         return [PageSpec(f"doc__page{n}", path, n) for n in (1, 2)]
 
     @staticmethod
-    def _answer(request, box=(100, 200, 300, 400)):
-        return json.dumps({"items": [
-            {"kind": "figure", "box": box, "caption": "Fig. 1.\nA  plot", "caption_box": []},
-        ]})
+    def _answer(box=(100, 200, 300, 400), caption="Fig. 1.\nA  plot", neighbours=False, zooms=()):
+        return json.dumps({
+            "items": [{
+                "kind": "figure", "box": box, "caption": caption, "caption_box": [],
+                "number": "1", "continues_previous": False,
+            }],
+            "see_neighbours": neighbours,
+            "zoom_boxes": list(zooms),
+        })
 
     def test_boxes_are_returned_in_page_coordinates(self, specs):
         api = _make_api()
@@ -522,7 +527,7 @@ class TestLocateItems:
                 [image, _text] = request["params"]["messages"][0]["content"]
                 pixmap = pymupdf.Pixmap(base64.b64decode(image["source"]["data"]))
                 box = (0, 0, pixmap.width, pixmap.height)
-                answers[request["custom_id"]] = self._answer(request, box)
+                answers[request["custom_id"]] = self._answer(box)
             return answers
 
         with patch.object(api, "_submit_and_poll", submit):
@@ -542,7 +547,7 @@ class TestLocateItems:
             sent.append([r["custom_id"] for r in requests])
             # Answer the second page only when it is sent again.
             return {
-                r["custom_id"]: self._answer(r) if i == 0 else "not JSON"
+                r["custom_id"]: self._answer() if i == 0 else "not JSON"
                 for i, r in enumerate(requests)
             }
 
@@ -556,3 +561,49 @@ class TestLocateItems:
         api = _make_api()
         with patch.object(api, "_submit_and_poll", lambda requests: {} if list(requests) else {}):
             assert api.locate_items_batch(specs) == [None, None]
+
+    def _ask(self, specs, first, second):
+        """Return the located items, and the requests of the second turn."""
+        api = _make_api()
+        turns = []
+
+        def submit(requests):
+            turns.append(list(requests))
+            answer = first if len(turns) == 1 else second
+            return {r["custom_id"]: answer for r in turns[-1]} if answer else {}
+
+        with patch.object(api, "_submit_and_poll", submit):
+            return api.locate_items_batch(specs), turns[1:]
+
+    def test_clear_page_gets_one_turn(self, specs):
+        _located, later_turns = self._ask(specs, self._answer(), None)
+
+        assert later_turns == []
+
+    def test_neighbouring_pages_are_sent_when_asked_for(self, specs):
+        located, [requests] = self._ask(
+            specs, self._answer(neighbours=True), self._answer(caption="Fig. 1. Better"),
+        )
+
+        assert [[i.caption for i in items] for items in located] == [["Fig. 1. Better"]] * 2
+        for request, name in zip(requests, ("next", "previous")):
+            question, answer, extra = request["params"]["messages"]
+            assert (question["role"], answer["role"], extra["role"]) == ("user", "assistant", "user")
+            assert answer["content"] == self._answer(neighbours=True)
+            # Expect one neighbour because the document has two pages.
+            assert [c["type"] for c in extra["content"]] == ["text", "image", "text"]
+            assert name in extra["content"][0]["text"]
+
+    def test_enlarged_area_has_a_higher_resolution(self, specs):
+        box = (100, 200, 500, 400)
+        _located, [requests] = self._ask(specs[:1], self._answer(zooms=[box]), self._answer())
+
+        image = requests[0]["params"]["messages"][2]["content"][1]
+        pixmap = pymupdf.Pixmap(base64.b64decode(image["source"]["data"]))
+        assert pixmap.width > box[2] - box[0]
+        assert pixmap.width / pixmap.height == pytest.approx(2, rel=0.05)
+
+    def test_first_answer_is_kept_if_the_second_turn_fails(self, specs):
+        located, _ = self._ask(specs, self._answer(neighbours=True), None)
+
+        assert [[i.caption for i in items] for items in located] == [["Fig. 1. A plot"]] * 2

@@ -59,8 +59,8 @@ def pdf(tmp_path: Path) -> Path:
     return path
 
 
-def _table(caption: str = "Table 1. Results") -> PageItem:
-    return PageItem("table", BOX, caption, CAPTION_BOX if caption else None)
+def _table(caption: str = "Table 1. Results", number: str = "1", **fields) -> PageItem:
+    return PageItem("table", BOX, caption, CAPTION_BOX if caption else None, number, **fields)
 
 
 def _extract(pdf: Path, api: FakeAPI, images_dir: Path | None = None):
@@ -120,13 +120,12 @@ class TestTables:
         assert table.bbox == spec.bbox
         assert (table.headers, table.rows) == (["A", "B"], [["1", "2"]])
 
-    @pytest.mark.parametrize("transcribed, expected", [
-        ("Table 1. Full results", "Table 1. Full results"),
-        ("Results", "Table 1. Results"),
-        ("", "Table 1. Results"),
+    @pytest.mark.parametrize("located, transcribed, expected", [
+        ("Table 1. Results", "Results", "Table 1. Results"),
+        ("", "Specifications", "Specifications"),
     ])
-    def test_caption_keeps_its_number(self, pdf: Path, transcribed, expected):
-        api = FakeAPI([[_table()], []], [[_response(transcribed)]])
+    def test_caption_from_the_page_comes_first(self, pdf: Path, located, transcribed, expected):
+        api = FakeAPI([[_table(located)], []], [[_response(transcribed)]])
 
         assert _extract(pdf, api).tables[0].caption == expected
 
@@ -162,6 +161,7 @@ class TestTables:
         found = _extract(pdf, api)
 
         assert found.tables == []
+        assert found.tables_unread == 1
         assert len(found.vision_details) == 1
 
     def test_table_without_a_caption_is_never_read_from_the_full_page(self, pdf: Path):
@@ -179,15 +179,31 @@ class TestTables:
         [table] = _extract(pdf, api).tables
         assert table.caption == "Table 1. Results"
 
-    def test_continued_table_takes_the_caption_of_the_first_part(self, pdf: Path):
-        parts = [
-            _response("Table 1. Results", headers=["Study\u2019s year", "N"]),
-            _response(headers=["Study's year", "N"]),
-        ]
-        api = FakeAPI([[_table()], [_table("")]], [parts])
+    def test_continued_table_takes_the_caption_and_number_of_its_first_part(self, tmp_path: Path):
+        path = tmp_path / "long.pdf"
+        with pymupdf.open() as doc:
+            for _ in range(3):
+                doc.new_page()
+            doc.save(str(path))
+        parts = [_table(), _table("", "", continues_previous=True), _table("", "", continues_previous=True)]
+        api = FakeAPI([[part] for part in parts], [[_response()] * 3])
 
-        first, second = _extract(pdf, api).tables
-        assert second.caption.startswith(first.caption)
+        tables = _extract(path, api).tables
+
+        assert [t.number for t in tables] == ["1"] * 3
+        assert [t.caption for t in tables] == ["Table 1. Results"] + ["Table 1. Results (continued)"] * 2
+
+    def test_continued_table_follows_the_last_table_of_the_previous_page(self, pdf: Path):
+        continued = _table("Table 2 (cont.)", "2", continues_previous=True)
+        api = FakeAPI([[_table(), _table("Table 2. More", "2")], [continued, _table("Table 3. New", "3")]],
+                      [[_response(rows=[[str(i)]]) for i in range(4)]])
+
+        assert [t.caption for t in _extract(pdf, api).tables][2:] == ["Table 2. More (continued)", "Table 3. New"]
+
+    def test_continued_table_without_a_first_part_keeps_its_caption(self, pdf: Path):
+        api = FakeAPI([[], [_table("Table 2 (cont.)", "2", continues_previous=True)]], [[_response()]])
+
+        assert _extract(pdf, api).tables[0].caption == "Table 2 (cont.)"
 
     def test_answers_go_to_the_right_document(self, pdf: Path):
         api = FakeAPI(

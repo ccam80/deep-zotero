@@ -29,7 +29,6 @@ from .models import (
     CONFIDENCE_GAP_FILL,
 )
 from .section_classifier import categorize_heading
-from .feature_extraction.captions import _parse_caption_number, find_all_captions
 from .feature_extraction.sideways import (
     SidewaysRegion,
     extract_sideways_page,
@@ -425,10 +424,7 @@ def extract_document(
             sideways={i + 1: region for i, region in sideways.items()},
         )
     else:
-        # Leave captions out of the grade because we look for figures and tables only with vision.
-        completeness = _compute_completeness(
-            doc, pages, sections, [], [], stats, count_captions=False,
-        )
+        completeness = _compute_completeness(sections, [], [], stats)
     doc.close()
 
     return DocumentExtraction(
@@ -1066,22 +1062,17 @@ def _compute_stats(
 
 
 def _compute_completeness(
-    doc: pymupdf.Document,
-    pages: list[PageExtraction],
     sections: list[SectionSpan],
     tables: list[ExtractedTable],
     figures: list[ExtractedFigure],
     stats: dict,
-    count_captions: bool = True,
+    tables_unread: int = 0,
+    failed_pages: int = 0,
 ) -> ExtractionCompleteness:
-    """Compare the extracted figures and tables with the captions on the pages.
+    """Count what was extracted from a document and what could not be read.
 
     Parameters
     ----------
-    doc : pymupdf.Document
-        Document that was extracted.
-    pages : list of PageExtraction
-        Pages of the document.
     sections : list of SectionSpan
         Sections found in the text.
     tables : list of ExtractedTable
@@ -1090,118 +1081,35 @@ def _compute_completeness(
         Extracted figures.
     stats : dict
         Page counts from ``_compute_stats``.
-    count_captions : bool
-        False to grade the text only.
+    tables_unread : int
+        Number of tables that were located but not transcribed.
+    failed_pages : int
+        Number of pages without a vision answer.
 
     Returns
     -------
     ExtractionCompleteness
-        Counts of what was found and what is missing.
+        Counts, with a grade.
     """
-    fig_nums: set[str] = set()
-    tab_nums: set[str] = set()
-
-    for page in doc if count_captions else ():
-        for cap in find_all_captions(page, include_figures=True, include_tables=True):
-            if cap.number:
-                if cap.caption_type == "figure":
-                    fig_nums.add(cap.number)
-                elif cap.caption_type == "table":
-                    tab_nums.add(cap.number)
-
-    tables_with_captions = sum(1 for t in tables if t.caption)
-
-    # --- Content quality signals ---
-    garbled_cells = 0
-    interleaved_cells = 0
-    encoding_artifact_captions = 0
-    tables_1x1 = 0
-    for t in tables:
-        report = _check_content_readability(t)
-        garbled_cells += report["garbled_cells"]
-        interleaved_cells += report["interleaved_cells"]
-        if report["encoding_artifacts"]:
-            encoding_artifact_captions += 1
-        if t.num_rows <= 1 and t.num_cols <= 1:
-            tables_1x1 += 1
-
-    # Duplicate captions: count caption texts that appear more than once.
-    # Exclude "(continued)" captions — multi-page tables legitimately
-    # produce multiple continuation captions with the same text.
-    _CONTINUED_RE = re.compile(r"\(continued\)", re.IGNORECASE)
-    all_captions: list[str] = []
-    for f in figures:
-        if f.caption and not _CONTINUED_RE.search(f.caption):
-            all_captions.append(f.caption.strip())
-    for t in tables:
-        if t.caption and not _CONTINUED_RE.search(t.caption):
-            all_captions.append(t.caption.strip())
-    seen_captions: set[str] = set()
-    duplicate_captions = 0
-    for cap in all_captions:
-        if cap in seen_captions:
-            duplicate_captions += 1
-        seen_captions.add(cap)
-
-    # Caption number gaps: find missing integers in 1..max sequences
-    def _find_gaps(nums: set[str]) -> list[str]:
-        int_nums = set()
-        for n in nums:
-            try:
-                int_nums.add(int(n))
-            except ValueError:
-                pass  # skip non-integer like "A.1", "S1"
-        if not int_nums:
-            return []
-        full_range = set(range(1, max(int_nums) + 1))
-        missing = sorted(full_range - int_nums)
-        return [str(m) for m in missing]
-
-    # Compute gaps from caption numbers found on pages
-    figure_number_gaps = _find_gaps(fig_nums)
-    table_number_gaps = _find_gaps(tab_nums)
-
-    # Unmatched captions: caption numbers found on pages but not on any
-    # extracted object's caption.  This is a set-level check (not just count).
-    matched_fig_nums: set[str] = set()
-    for f in figures:
-        if f.caption:
-            num = _parse_caption_number(f.caption)
-            if num:
-                matched_fig_nums.add(num)
-
-    matched_tab_nums: set[str] = set()
-    for t in tables:
-        if t.caption:
-            num = _parse_caption_number(t.caption)
-            if num:
-                matched_tab_nums.add(num)
-
-    unmatched_fig = sorted(fig_nums - matched_fig_nums, key=lambda x: (len(x), x))
-    unmatched_tab = sorted(tab_nums - matched_tab_nums, key=lambda x: (len(x), x))
-
+    reports = [_check_content_readability(t) for t in tables]
+    # Leave out continued tables because you expect them to repeat a caption.
+    captions = [f.caption for f in figures if f.caption]
+    captions += [t.caption for t in tables if t.caption and not t.continues_previous]
     return ExtractionCompleteness(
         text_pages=stats.get("text_pages", 0),
         empty_pages=stats.get("empty_pages", 0),
         ocr_pages=stats.get("ocr_pages", 0),
         figures_found=len(figures),
-        figure_captions_found=len(fig_nums),
-        figures_missing=max(0, len(fig_nums) - len(figures)),
         tables_found=len(tables),
-        table_captions_found=len(tab_nums),
-        tables_missing=max(0, len(tab_nums) - len(tables)),
-        figures_with_captions=len(figures),
-        tables_with_captions=tables_with_captions,
+        tables_unread=tables_unread,
+        failed_pages=failed_pages,
+        tables_with_captions=sum(1 for t in tables if t.caption),
         sections_identified=len([s for s in sections if s.label != "preamble"]),
         unknown_sections=len([s for s in sections if s.label == "unknown"]),
         has_abstract=any(s.label == "abstract" for s in sections),
-        garbled_table_cells=garbled_cells,
-        interleaved_table_cells=interleaved_cells,
-        encoding_artifact_captions=encoding_artifact_captions,
-        tables_1x1=tables_1x1,
-        duplicate_captions=duplicate_captions,
-        figure_number_gaps=figure_number_gaps,
-        table_number_gaps=table_number_gaps,
-        unmatched_figure_captions=unmatched_fig,
-        unmatched_table_captions=unmatched_tab,
+        garbled_table_cells=sum(r["garbled_cells"] for r in reports),
+        interleaved_table_cells=sum(r["interleaved_cells"] for r in reports),
+        encoding_artifact_captions=sum(bool(r["encoding_artifacts"]) for r in reports),
+        tables_1x1=sum(t.num_rows <= 1 and t.num_cols <= 1 for t in tables),
+        duplicate_captions=len(captions) - len(set(captions)),
     )

@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING
 
 import pymupdf
 
-from .feature_extraction.captions import _parse_caption_number
 from .feature_extraction.page_vision import PageItem, PageSpec
 from .feature_extraction.postprocessors.cell_cleaning import clean_cells
 from .feature_extraction.vision_extract import AgentResponse, compute_recrop_bbox
@@ -53,6 +52,7 @@ class Visuals:
     tables: list[ExtractedTable] = field(default_factory=list)
     vision_details: list[dict] = field(default_factory=list)
     failed_pages: list[int] = field(default_factory=list)  # Pages without a vision answer
+    tables_unread: int = 0  # Tables that were located but not transcribed
 
 
 @dataclass
@@ -64,7 +64,7 @@ class _TableCrop:
     pending: PendingVisionWork
     page_num: int
     bbox: tuple[float, float, float, float]
-    caption: str
+    item: PageItem
     rotation: int  # Clockwise degrees by which to turn the crop
     from_ocr: bool  # True if the PDF file has no usable text for the crop
 
@@ -112,10 +112,10 @@ def resolve_pending_vision(
         ext.vision_details = visuals.vision_details or None
         ext.failed_pages = visuals.failed_pages
         _drop_table_text(ext, work.text_boxes, ext.tables)
-        with pymupdf.open(str(work.pdf_path)) as doc:
-            ext.completeness = _compute_completeness(
-                doc, ext.pages, ext.sections, ext.tables, ext.figures, ext.stats,
-            )
+        ext.completeness = _compute_completeness(
+            ext.sections, ext.tables, ext.figures, ext.stats,
+            tables_unread=visuals.tables_unread, failed_pages=len(visuals.failed_pages),
+        )
         ext.quality_grade = ext.completeness.grade
         ext.pending_vision = None
 
@@ -159,13 +159,16 @@ def extract_visuals(
                 items[page_num] = page_items or []
             if result.failed_pages:
                 logger.warning(f"{key}: no vision answer for pages {result.failed_pages}")
+            _name_continued_tables(items)
             result.figures = _build_figures(doc, work, items)
             crops.extend(_find_table_crops(doc, key, work, items))
 
     transcripts = _transcribe(crops, vision_api)
     for key, result in visuals.items():
-        result.tables, result.vision_details = _build_tables(
-            [(c, t) for c, t in zip(crops, transcripts, strict=True) if c.doc_key == key]
+        transcribed = [(c, t) for c, t in zip(crops, transcripts, strict=True) if c.doc_key == key]
+        result.tables, result.vision_details = _build_tables(transcribed)
+        result.tables_unread = sum(
+            t.response.is_table and not _has_content(t.response) for _, t in transcribed
         )
     return visuals
 
@@ -191,6 +194,26 @@ def _add_margin(
     rect = pymupdf.Rect(min(edges[0]), min(edges[1]), max(edges[2]), max(edges[3]))
     margin = (-_CROP_MARGIN, -_CROP_MARGIN, _CROP_MARGIN, _CROP_MARGIN)
     return tuple((rect + margin) & page.rect)
+
+
+def _name_continued_tables(items: dict[int, list[PageItem]]) -> None:
+    """Give each continued table the caption and number of its first part, in place.
+
+    Parameters
+    ----------
+    items : dict of int to list of PageItem
+        Figures and tables of one document, by page number.
+    """
+    first_parts: dict[int, PageItem] = {}
+    for page_num in sorted(items):
+        previous = [i for i in items.get(page_num - 1, []) if i.kind == "table"]
+        for item in items[page_num]:
+            if item.continues_previous and previous:
+                first = first_parts.get(id(previous[-1]), previous[-1])
+                first_parts[id(item)] = first
+                if first.caption:
+                    item.caption = f"{first.caption} (continued)"
+                    item.number = first.number
 
 
 def _build_figures(
@@ -227,6 +250,7 @@ def _build_figures(
                 bbox=bbox,
                 caption=_normalize_ligatures(item.caption),
                 image_path=image_path,
+                number=item.number,
             ))
     return figures
 
@@ -266,7 +290,7 @@ def _find_table_crops(
                 rotation = _find_text_rotation(page, bbox)
                 from_ocr = not page.get_text("text", clip=pymupdf.Rect(bbox)).strip()
             crops.append(_TableCrop(
-                key, len(crops), work, page_num, bbox, item.caption, rotation, from_ocr,
+                key, len(crops), work, page_num, bbox, item, rotation, from_ocr,
             ))
     return crops
 
@@ -323,20 +347,20 @@ def _build_table_spec(
         page_num=crop.page_num,
         bbox=bbox,
         raw_text=raw_text,
-        caption=crop.caption,
+        caption=crop.item.caption,
         rotation=crop.rotation,
         from_ocr=crop.from_ocr,
     )
 
 
+def _has_content(response: AgentResponse) -> bool:
+    """Return True if a response has a table, whole or in part."""
+    return response.parse_success and response.is_table and bool(response.headers or response.rows)
+
+
 def _is_complete(response: AgentResponse) -> bool:
     """Return True if a response has a whole table."""
-    return (
-        response.parse_success
-        and response.is_table
-        and not response.is_incomplete
-        and bool(response.headers or response.rows)
-    )
+    return _has_content(response) and not response.is_incomplete
 
 
 def _transcribe(crops: list[_TableCrop], vision_api: "VisionAPI") -> list[_Transcript]:
@@ -383,7 +407,7 @@ def _transcribe(crops: list[_TableCrop], vision_api: "VisionAPI") -> list[_Trans
         if not response.is_table or _is_complete(response):
             continue
         bbox = crop.bbox
-        if crop.caption:
+        if crop.item.caption:
             with pymupdf.open(str(crop.pending.pdf_path)) as doc:
                 bbox = tuple(_load_page(doc, crop.page_num).rect)
         elif response.parse_success:
@@ -392,7 +416,7 @@ def _transcribe(crops: list[_TableCrop], vision_api: "VisionAPI") -> list[_Trans
         retries.append((i, bbox))
     for i, response in run(retries, "fullpage_").items():
         transcripts[i].fullpage = response
-        if response.parse_success and response.is_table and (response.headers or response.rows):
+        if _has_content(response):
             transcripts[i].response = response
     return transcripts
 
@@ -420,7 +444,7 @@ def _build_tables(
     for crop, transcript in transcribed:
         response, fullpage = transcript.response, transcript.fullpage
         details.append({
-            "text_layer_caption": crop.caption,
+            "text_layer_caption": crop.item.caption,
             "vision_caption": response.caption,
             "page_num": crop.page_num,
             "crop_bbox": list(crop.bbox),
@@ -440,17 +464,13 @@ def _build_tables(
             "fullpage_parse_success": fullpage.parse_success if fullpage else None,
         })
         if not response.is_table:
-            logger.info(f"Page {crop.page_num}: no table in the crop for {crop.caption[:80]!r}")
+            logger.info(f"Page {crop.page_num}: no table in the crop for {crop.item.caption[:80]!r}")
             continue
-        if not response.parse_success or not (response.headers or response.rows):
-            logger.warning(f"Page {crop.page_num}: could not read the table {crop.caption[:80]!r}")
+        if not _has_content(response):
+            logger.warning(f"Page {crop.page_num}: could not read the table {crop.item.caption[:80]!r}")
             continue
 
         headers, rows = clean_cells(response.headers, response.rows)
-        caption = response.caption or crop.caption
-        # Use the caption from the page when the transcript leaves out the table number.
-        if _parse_caption_number(crop.caption) and not _parse_caption_number(caption):
-            caption = crop.caption
         from_fullpage.append(transcript.is_from_fullpage)
         tables.append(ExtractedTable(
             page_num=crop.page_num,
@@ -458,14 +478,15 @@ def _build_tables(
             bbox=tuple(crop.bbox),
             headers=headers,
             rows=rows,
-            caption=_normalize_ligatures(caption),
+            caption=_normalize_ligatures(crop.item.caption or response.caption),
             caption_position="above",
             footnotes=response.footnotes,
             extraction_strategy="vision",
+            number=crop.item.number,
+            continues_previous=crop.item.continues_previous,
         ))
 
     tables = _drop_repeated_tables(tables, from_fullpage)
-    _assign_continuation_captions(tables)
     n_on_page: Counter[int] = Counter()
     for table in tables:
         if not table.caption:
@@ -480,7 +501,7 @@ def _drop_repeated_tables(
 ) -> list[ExtractedTable]:
     """Remove each full-page table that repeats another table on its page.
 
-    Compare the page, caption, headers and rows to recognise a repeat.
+    Compare the page, headers and rows to recognise a repeat.
 
     Parameters
     ----------
@@ -495,7 +516,7 @@ def _drop_repeated_tables(
         Remaining tables, in their original order.
     """
     def key(t: ExtractedTable) -> tuple:
-        return t.page_num, t.caption, tuple(t.headers), tuple(map(tuple, t.rows))
+        return t.page_num, tuple(t.headers), tuple(map(tuple, t.rows))
 
     # We collect the cropped tables first because we may reach a repeat before its original.
     seen = {key(t) for t, fullpage in zip(tables, from_fullpage, strict=True) if not fullpage}
@@ -507,52 +528,6 @@ def _drop_repeated_tables(
             seen.add(key(t))
         kept.append(t)
     return kept
-
-
-def _header_key(headers: list[str]) -> tuple[str, ...]:
-    """Return the words of the column headers, for comparing two tables."""
-    # Drop punctuation because the model can write the same apostrophe in different ways.
-    words = (" ".join(re.findall(r"\w+", header.lower())) for header in headers)
-    return tuple(w for w in words if w)
-
-
-def _assign_continuation_captions(tables: list[ExtractedTable]) -> None:
-    """Give each continued table without a caption the caption of its first part, in place.
-
-    Recognise a continued table by comparing its column headers with those of the
-    captioned tables at most two pages away.
-
-    Parameters
-    ----------
-    tables : list of ExtractedTable
-        Tables of one document.
-    """
-    for t in tables:
-        if t.caption and not t.caption.startswith(SYNTHETIC_CAPTION_PREFIX):
-            continue
-        if not t.headers or len(t.headers) < 2:
-            continue
-
-        t_key = _header_key(t.headers)
-        if not t_key:
-            continue
-
-        # Search for a captioned table with matching headers
-        for other in tables:
-            if other is t:
-                continue
-            if not other.caption or other.caption.startswith(SYNTHETIC_CAPTION_PREFIX):
-                continue
-            if abs(other.page_num - t.page_num) > 2:
-                continue
-
-            if t_key == _header_key(other.headers):
-                t.caption = f"{other.caption} (continued)"
-                logger.debug(
-                    "Assigned continuation caption on page %d from page %d: '%s'",
-                    t.page_num, other.page_num, t.caption[:60],
-                )
-                break
 
 
 # ---------------------------------------------------------------------------

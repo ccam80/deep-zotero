@@ -2,13 +2,12 @@
 import hashlib
 import json
 import logging
-import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
 import pymupdf
 from tqdm import tqdm
-from ._reference_matcher import get_reference_context, match_references
+from ._reference_matcher import link_references
 from .config import Config
 from .index_stats import refresh_index_stats
 from .zotero_client import ZoteroClient
@@ -33,10 +32,6 @@ VISUALS_VERSION = "page-vision-1"
 
 # We update this many pages at a time so that you lose little work if you stop.
 _UPDATE_PAGES = 2000
-
-
-_TABLE_NUMBER_RE = re.compile(r"(?:Table|Tab\.?)\s+(\d+)", re.IGNORECASE)
-_FIGURE_NUMBER_RE = re.compile(r"(?:Figure|Fig\.?)\s+(\d+)", re.IGNORECASE)
 
 
 def _unmatched_message(
@@ -645,18 +640,9 @@ class Indexer:
         figures : list of ExtractedFigure
             Figures to store.
         """
-        ref_map = match_references(full_markdown, chunks, tables, figures)
-        for kind, pattern, visuals in (
-            ("table", _TABLE_NUMBER_RE, tables), ("figure", _FIGURE_NUMBER_RE, figures),
-        ):
-            for visual in visuals:
-                number = pattern.search(visual.caption or "")
-                if number:
-                    visual.reference_context = get_reference_context(
-                        full_markdown, chunks, ref_map, kind, int(number.group(1)),
-                    )
-        self.store.add_tables(item_key, doc_meta, tables, ref_map=ref_map)
-        self.store.add_figures(item_key, doc_meta, figures, ref_map=ref_map)
+        link_references(full_markdown, chunks, tables, figures)
+        self.store.add_tables(item_key, doc_meta, tables)
+        self.store.add_figures(item_key, doc_meta, figures)
 
     def index_document(self, item: ZoteroItem) -> int:
         """Index a single document. Returns number of chunks created."""

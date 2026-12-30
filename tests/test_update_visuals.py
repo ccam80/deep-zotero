@@ -24,7 +24,7 @@ def _visuals(work) -> Visuals:
         image = render_figure(doc, 1, BBOX, work.images_dir, 0)
     return Visuals(
         figures=[ExtractedFigure(1, 0, BBOX, "Figure 1. New plot", image)],
-        tables=[ExtractedTable(1, 0, BBOX, ["A"], [["1"]], "Table 1. New results")],
+        tables=[ExtractedTable(1, 0, BBOX, ["A"], [["1"]], "Table 1. New results", number="1")],
     )
 
 
@@ -50,7 +50,7 @@ def indexer(mock_config, tmp_path: Path):
         items.append(ZoteroItem(item_key=key, title=key, authors="A", year=2024, pdf_path=path))
         meta = {"title": key, "pdf_hash": ix._pdf_hash(path), "quality_grade": "B"}
         ix.store.add_chunks(key, meta, [
-            Chunk(text, i, 1, i * 20, i * 20 + len(text), "results") for i, text in enumerate(TEXT)
+            Chunk(text, i, 1, i * 40, i * 40 + len(text), "results") for i, text in enumerate(TEXT)
         ])
         ix.store.add_figures(key, meta, [ExtractedFigure(1, 0, BBOX, "Figure 9. Old plot")])
     ix.zotero = MagicMock()
@@ -155,3 +155,13 @@ def test_command_updates_instead_of_indexing(indexer: Indexer, extract, mock_con
 
     index_all.assert_not_called()
     assert "Papers updated: 2" in capsys.readouterr().out
+
+
+def test_table_context_is_the_text_that_refers_to_the_table(indexer: Indexer, extract):
+    from deep_zotero.server import _get_table_reference_context
+
+    indexer.update_visuals()
+    found = _get_table_reference_context(indexer.store, "ONE", table_page=1, table_index=0, window=0)
+
+    assert found["reference_found_in_chunk"] == 1
+    assert TEXT[1] in found["merged_text"]
