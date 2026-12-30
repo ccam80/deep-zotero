@@ -27,9 +27,14 @@ from .models import (
     CONFIDENCE_GAP_FILL,
 )
 from .section_classifier import categorize_heading
-from .feature_extraction.vision_extract import compute_all_crops, compute_recrop_bbox
+from .feature_extraction.vision_extract import compute_recrop_bbox
 from .feature_extraction.postprocessors.cell_cleaning import clean_cells
-from .feature_extraction.captions import _parse_caption_number, find_all_captions
+from .feature_extraction.captions import (
+    DetectedCaption,
+    _parse_caption_number,
+    find_all_captions,
+)
+from .feature_extraction.table_crops import plan_table_crops
 from .feature_extraction.sideways import (
     SidewaysRegion,
     extract_sideways_page,
@@ -87,7 +92,8 @@ class _CropInfo:
     caption_text: str
     crop_bbox: tuple[float, float, float, float]
     rotation: int = 0            # clockwise degrees by which to turn the crop
-    raw_text: str | None = None  # OCR text of a sideways crop
+    raw_text: str | None = None  # OCR text of the crop, or None if its text is not from OCR
+    from_layout: bool = False    # True if only the layout step found the table
     text_boxes: list["_TextBox"] = field(default_factory=list)
 
 
@@ -396,7 +402,7 @@ def _find_unread_pages(doc: "pymupdf.Document") -> list[int]:
 
 
 def _ocr_unless_text_layer(
-    run_ocr: "Callable | None", skip: "Container[int]"
+    run_ocr: "Callable | None", skip: "Container[int]", ocr_pages: set[int]
 ) -> "Callable | None":
     """Return an OCR callback that skips pages with a text layer.
 
@@ -406,6 +412,8 @@ def _ocr_unless_text_layer(
         OCR callback selected by pymupdf4llm, or None if no OCR engine is installed.
     skip : container of int
         Zero-based numbers of further pages to skip.
+    ocr_pages : set of int
+        Set to which the callback adds the zero-based number of each page it reads.
 
     Returns
     -------
@@ -419,8 +427,97 @@ def _ocr_unless_text_layer(
     def ocr_page(page, **kwargs):
         if page.number not in skip and not _has_text_layer(page):
             run_ocr(page, **kwargs)
+            ocr_pages.add(page.number)
 
     return ocr_page
+
+
+def _find_page_captions(
+    page: "pymupdf.Page", chunk: dict, region: SidewaysRegion | None, from_ocr: bool
+) -> list[DetectedCaption]:
+    """Find the captions on a page, outside its sideways region.
+
+    Parameters
+    ----------
+    page : pymupdf.Page
+        Page to search, with any OCR text.
+    chunk : dict
+        pymupdf4llm chunk of the page.
+    region : SidewaysRegion or None
+        Sideways region of the page.
+    from_ocr : bool
+        True if the page's text is from OCR.
+
+    Returns
+    -------
+    list of DetectedCaption
+        Captions, from the top of the page down.
+    """
+    caption_boxes = [
+        box["bbox"] for box in chunk.get("page_boxes", []) if box.get("class") == "caption"
+    ]
+    captions = find_all_captions(page, caption_boxes=caption_boxes, from_ocr=from_ocr)
+    if region is None:
+        return captions
+    # Ignore captions read from stray characters in the hidden text of a sideways region.
+    return [c for c in captions if not _has_center_in(c.bbox, region.bbox)]
+
+
+def _collect_crops(
+    page: "pymupdf.Page",
+    chunk: dict,
+    captions: list[DetectedCaption],
+    region: SidewaysRegion | None,
+    from_ocr: bool,
+) -> list[_CropInfo]:
+    """Return the parts of a page to send for table extraction.
+
+    Parameters
+    ----------
+    page : pymupdf.Page
+        Page to crop, with any OCR text.
+    chunk : dict
+        pymupdf4llm chunk of the page.
+    captions : list of DetectedCaption
+        Captions from `_find_page_captions`.
+    region : SidewaysRegion or None
+        Sideways region of the page.
+    from_ocr : bool
+        True if the page's text is from OCR.
+
+    Returns
+    -------
+    list of _CropInfo
+        Crops, with the sideways region last.
+    """
+    pnum = chunk["metadata"]["page_number"]
+    upright = chunk
+    if region is not None:
+        boxes = [b for b in chunk["page_boxes"] if not _has_center_in(b["bbox"], region.bbox)]
+        upright = {**chunk, "page_boxes": boxes}
+
+    crops = [
+        _CropInfo(
+            page_num=pnum,
+            caption_text=crop.caption,
+            crop_bbox=crop.bbox,
+            # Keep the OCR text here because you do not find it in the PDF file.
+            raw_text=page.get_text("text", clip=pymupdf.Rect(crop.bbox)) if from_ocr else None,
+            text_boxes=_text_boxes_in_crop(chunk, crop.bbox),
+            from_layout=crop.from_layout,
+        )
+        for crop in plan_table_crops(page.rect, captions, upright, from_ocr)
+    ]
+    if region is not None:
+        crops.append(_CropInfo(
+            page_num=pnum,
+            caption_text="",
+            crop_bbox=region.bbox,
+            rotation=region.rotation,
+            raw_text=chunk["text"],
+            text_boxes=_text_boxes_in_crop(chunk, region.bbox),
+        ))
+    return crops
 
 
 def _find_sideways_pages(
@@ -540,10 +637,11 @@ def extract_document(
         ocr_language=ocr_language,
     )
     run_ocr = select_ocr_function()
+    ocr_pages: set[int] = set()
 
     with pymupdf.open(str(pdf_path)) as source:
         sideways = _find_sideways_pages(source, run_ocr, ocr_language)
-        kwargs["ocr_function"] = _ocr_unless_text_layer(run_ocr, skip=sideways)
+        kwargs["ocr_function"] = _ocr_unless_text_layer(run_ocr, sideways, ocr_pages)
         page_chunks: list[dict] = pymupdf4llm.to_markdown(source, **kwargs)
         _restore_hidden_pages(source, page_chunks, kwargs)
 
@@ -556,7 +654,18 @@ def extract_document(
                 source[i], region, run_ocr, ocr_language,
                 lambda doc: pymupdf4llm.to_markdown(doc, **upright_kwargs),
             ))
-    _restore_blank_pages(pdf_path, page_chunks, kwargs)
+
+        _restore_blank_pages(pdf_path, page_chunks, kwargs)
+
+        # Search this copy of the document because only this one has the OCR text.
+        page_captions = [
+            _find_page_captions(source[i], chunk, sideways.get(i), i in ocr_pages)
+            for i, chunk in enumerate(page_chunks)
+        ]
+        page_crops = [
+            _collect_crops(source[i], chunk, page_captions[i], sideways.get(i), i in ocr_pages)
+            for i, chunk in enumerate(page_chunks)
+        ]
 
     # Build pages and full markdown
     pages: list[PageExtraction] = []
@@ -618,17 +727,12 @@ def extract_document(
                 if p.page_num == pnum:
                     page_label = assign_section(p.char_start, sections)
                     break
-            if page_label in ("references", "appendix"):
-                continue
 
-        all_captions_on_page = find_all_captions(page)
-        region = sideways.get(pnum - 1)
-        if region is not None:
-            # Ignore captions read from stray characters in the hidden text of a sideways region.
-            all_captions_on_page = [
-                c for c in all_captions_on_page
-                if not _has_center_in(c.bbox, region.bbox)
-            ]
+        all_captions_on_page = page_captions[pnum - 1]
+        # Skip pages without captions because the layout step can take references for a table.
+        is_sideways = pnum - 1 in sideways
+        if page_label == "references" and not all_captions_on_page and not is_sideways:
+            continue
 
         page_figs = _extract_figures_for_page(
             page, pnum, chunk, write_images, images_dir, doc,
@@ -640,22 +744,7 @@ def extract_document(
             fig_idx += 1
 
         if vision_api is not None:
-            for cap, crop_bbox in compute_all_crops(page, all_captions_on_page, caption_type="table"):
-                crop_infos.append(_CropInfo(
-                    page_num=pnum,
-                    caption_text=cap.text,
-                    crop_bbox=crop_bbox,
-                    text_boxes=_text_boxes_in_crop(chunk, crop_bbox),
-                ))
-            if region is not None:
-                crop_infos.append(_CropInfo(
-                    page_num=pnum,
-                    caption_text="",
-                    crop_bbox=region.bbox,
-                    rotation=region.rotation,
-                    raw_text=chunk["text"],
-                    text_boxes=_text_boxes_in_crop(chunk, region.bbox),
-                ))
+            crop_infos.extend(page_crops[pnum - 1])
 
     # --- Vision spec collection (deferred — actual API call in resolve_pending_vision) ---
     tables: list[ExtractedTable] = []
@@ -1002,6 +1091,8 @@ def resolve_pending_vision(
         doc = pymupdf.open(str(pending.pdf_path))
         try:
             for local_idx, resp in enumerate(responses):
+                if not resp.is_table:
+                    continue
                 crop_info = pending.crop_infos[local_idx]
                 page = doc[crop_info.page_num - 1]
 
@@ -1017,6 +1108,10 @@ def resolve_pending_vision(
                     b2_mapping.append((doc_key, local_idx, "recrop"))
                     continue
 
+                # Accept what we read from a layout box unless we failed to parse it.
+                if crop_info.from_layout and resp.parse_success:
+                    continue
+
                 # Full-page triggers (disjoint from recrop):
                 needs_fullpage = False
                 if resp.is_incomplete and not resp.recrop_needed:
@@ -1027,7 +1122,8 @@ def resolve_pending_vision(
                     needs_fullpage = True
 
                 if needs_fullpage:
-                    rect = page.rect
+                    # Repeat a layout crop because we could read another table on the full page.
+                    rect = pymupdf.Rect(crop_info.crop_bbox if crop_info.from_layout else page.rect)
                     b2_specs.append(_vision_spec(
                         doc, pending.pdf_path, crop_info,
                         f"{doc_key}__fullpage_p{crop_info.page_num}_t{local_idx}",
@@ -1071,6 +1167,8 @@ def resolve_pending_vision(
             continue
         need_followup: list[tuple[int, object]] = []
         for local_idx, rc_resp in recrop_dict.items():
+            if pending.crop_infos[local_idx].from_layout:
+                continue
             if rc_resp.parse_success and not rc_resp.is_incomplete and (rc_resp.headers or rc_resp.rows):
                 continue
             need_followup.append((local_idx, rc_resp))
@@ -1133,12 +1231,14 @@ def resolve_pending_vision(
         doc = pymupdf.open(str(pending.pdf_path))
         try:
             if tables:
-                # Skip sideways tables because the text above them is the running head.
-                sideways = {
-                    (c.page_num, tuple(c.crop_bbox)) for c in pending.crop_infos if c.rotation
+                # Skip sideways tables because the text above them is the running head, and
+                # tables from the layout step because their crops include the title.
+                skip = {
+                    (c.page_num, tuple(c.crop_bbox))
+                    for c in pending.crop_infos if c.rotation or c.from_layout
                 }
                 _assign_heading_captions(
-                    doc, [t for t in tables if (t.page_num, t.bbox) not in sideways],
+                    doc, [t for t in tables if (t.page_num, t.bbox) not in skip],
                 )
                 _assign_continuation_captions(tables)
                 for t in tables:
@@ -1152,7 +1252,13 @@ def resolve_pending_vision(
                         )
 
                 # Figure-table overlap detection
-                _tag_figure_data_tables(tables, ext.figures)
+                # Keep tables from the layout step because it tells them apart from pictures.
+                from_layout = {
+                    (c.page_num, tuple(c.crop_bbox)) for c in pending.crop_infos if c.from_layout
+                }
+                _tag_figure_data_tables(
+                    [t for t in tables if (t.page_num, t.bbox) not in from_layout], ext.figures,
+                )
 
                 tables = [t for t in tables if not t.artifact_type]
 
@@ -1268,7 +1374,11 @@ def _build_tables_from_responses(
             recrop_resp = recrop_responses[i]
             # Only override if the recrop actually parsed — a failed recrop
             # should fall back to the (valid but incomplete) initial response.
-            if not recrop_resp.is_incomplete and recrop_resp.parse_success:
+            if (
+                not recrop_resp.is_incomplete
+                and recrop_resp.parse_success
+                and recrop_resp.is_table
+            ):
                 recrop_bbox_pct_used = orig_resp.recrop_bbox_pct
                 resp = recrop_resp
                 recropped = True
@@ -1289,6 +1399,7 @@ def _build_tables_from_responses(
             "recropped": recropped,
             "recrop_bbox_pct": recrop_bbox_pct_used,
             "parse_success": resp.parse_success,
+            "is_table": resp.is_table,
             "is_incomplete": resp.is_incomplete,
             "incomplete_reason": resp.incomplete_reason,
             "recrop_needed": orig_resp.recrop_needed,
@@ -1302,7 +1413,17 @@ def _build_tables_from_responses(
         }
         vision_details.append(detail)
 
-        if not resp.parse_success:
+        if not resp.is_table:
+            logger.info(
+                "Page %d: no table in the crop for %r",
+                crop_info.page_num, crop_info.caption_text[:80],
+            )
+            continue
+        if not resp.parse_success or not (resp.headers or resp.rows):
+            logger.warning(
+                "Page %d: no table read from the crop for %r",
+                crop_info.page_num, crop_info.caption_text[:80],
+            )
             continue
 
         cleaned_headers, cleaned_rows = clean_cells(resp.headers, resp.rows)

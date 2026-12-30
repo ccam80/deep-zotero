@@ -66,7 +66,8 @@ def test_upright_scan_is_not_turned(tmp_path):
     ex = extract_document(_create_scan(tmp_path / "upright.pdf", 0), vision_api=object())
 
     assert "BUTCHER" in ex.pages[0].markdown
-    assert ex.pending_vision is None
+    crops = ex.pending_vision.crop_infos if ex.pending_vision else []
+    assert not any(crop.rotation for crop in crops)
 
 
 @pytest.mark.parametrize("rotation", [0, 90, 180, 270])

@@ -5,18 +5,15 @@ from __future__ import annotations
 
 import json
 import re
-from unittest.mock import MagicMock
 
 import pymupdf
 import pytest
 
-from deep_zotero.feature_extraction.captions import DetectedCaption
 from deep_zotero.feature_extraction.vision_extract import (
     EXTRACTION_EXAMPLES,
     VISION_FIRST_SYSTEM,
     AgentResponse,
     _split_into_strips,
-    compute_all_crops,
     _IMAGE_PATCH,
     _MAX_IMAGE_EDGE,
     _MAX_IMAGE_TOKENS,
@@ -31,103 +28,11 @@ from deep_zotero.feature_extraction.vision_extract import (
 # ---------------------------------------------------------------------------
 
 
-def _make_caption(
-    y: float,
-    caption_type: str = "table",
-    x0: float = 100.0,
-    x1: float = 400.0,
-) -> DetectedCaption:
-    """Create a DetectedCaption at the given y position."""
-    return DetectedCaption(
-        text=f"{caption_type.capitalize()} 1.",
-        bbox=(x0, y, x1, y + 12.0),
-        y_center=y + 6.0,
-        caption_type=caption_type,
-        number="1",
-    )
-
-
-def _make_page(x0: float, y0: float, x1: float, y1: float) -> MagicMock:
-    """Create a mock PyMuPDF page with the given rect."""
-    page = MagicMock()
-    rect = MagicMock()
-    rect.x0 = x0
-    rect.y0 = y0
-    rect.x1 = x1
-    rect.y1 = y1
-    page.rect = rect
-    return page
-
-
 def _make_real_page() -> pymupdf.Page:
     """Create a real in-memory PyMuPDF page (A4 size)."""
     doc = pymupdf.open()
     page = doc.new_page(width=595, height=842)
     return page
-
-
-# ---------------------------------------------------------------------------
-# Task 2.1.1: compute_all_crops
-# ---------------------------------------------------------------------------
-
-
-class TestComputeAllCrops:
-    def test_single_table_caption(self):
-        page = _make_page(0.0, 0.0, 595.0, 842.0)
-        captions = [_make_caption(200.0, "table")]
-        result = compute_all_crops(page, captions)
-        assert len(result) == 1
-        cap, bbox = result[0]
-        assert bbox == (0.0, 200.0, 595.0, 842.0)
-
-    def test_two_table_captions(self):
-        page = _make_page(0.0, 0.0, 595.0, 842.0)
-        captions = [
-            _make_caption(200.0, "table"),
-            _make_caption(500.0, "table"),
-        ]
-        result = compute_all_crops(page, captions)
-        assert len(result) == 2
-        _, bbox_a = result[0]
-        _, bbox_b = result[1]
-        assert bbox_a == (0.0, 200.0, 595.0, 500.0)
-        assert bbox_b == (0.0, 500.0, 595.0, 842.0)
-
-    def test_table_then_figure_boundary(self):
-        page = _make_page(0.0, 0.0, 595.0, 842.0)
-        captions = [
-            _make_caption(200.0, "table"),
-            _make_caption(400.0, "figure"),
-        ]
-        result = compute_all_crops(page, captions, caption_type="table")
-        assert len(result) == 1
-        _, bbox = result[0]
-        assert bbox == (0.0, 200.0, 595.0, 400.0)
-
-    def test_no_matching_captions(self):
-        page = _make_page(0.0, 0.0, 595.0, 842.0)
-        captions = [
-            _make_caption(200.0, "figure"),
-            _make_caption(400.0, "figure"),
-        ]
-        result = compute_all_crops(page, captions, caption_type="table")
-        assert result == []
-
-    def test_full_page_width(self):
-        page = _make_page(0.0, 0.0, 595.0, 842.0)
-        # Caption has different x-coordinates than the page
-        cap = DetectedCaption(
-            text="Table 1.",
-            bbox=(150.0, 300.0, 450.0, 312.0),
-            y_center=306.0,
-            caption_type="table",
-            number="1",
-        )
-        result = compute_all_crops(page, [cap])
-        assert len(result) == 1
-        _, bbox = result[0]
-        assert bbox[0] == page.rect.x0   # x0 == page left
-        assert bbox[2] == page.rect.x1   # x1 == page right
 
 
 # ---------------------------------------------------------------------------
@@ -298,6 +203,12 @@ class TestParseAgentResponse:
         assert response.parse_success is True
         assert response.caption == "Table 3. Results by sex"
         assert response.recrop_needed is False
+
+    @pytest.mark.parametrize("field, expected", [({}, True), ({"is_table": False}, False)])
+    def test_denial_is_read_and_optional(self, field, expected):
+        """Check that a response without the field still counts as a table."""
+        raw = json.dumps({"headers": [], "rows": [], **field})
+        assert parse_agent_response(raw, "test").is_table is expected
 
     def test_recrop_needed(self):
         raw = json.dumps({

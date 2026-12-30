@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    import pymupdf
+import pymupdf
 
+if TYPE_CHECKING:
     from ..models import PageExtraction, SectionSpan
 
 # ---------------------------------------------------------------------------
@@ -15,14 +16,20 @@ if TYPE_CHECKING:
 # ---------------------------------------------------------------------------
 
 # Match roman numerals after a letter ("AII.3") in capitals only, so that we skip words.
-_NUM_GROUP = r"((?-i:[A-Z][IVXLCDM]+)(?:\.\d+)?|\d+|[IVXLCDM]+|[A-Z]\.\d+|S\d+)"
+_NUM_GROUP = (
+    r"((?-i:[A-Z][IVXLCDM]+)(?:\.\d+)*|\d+(?:\.\d+)*|[IVXLCDM]+(?:\.\d+)*"
+    r"|[A-Z]{1,2}\.?\d+(?:\.\d+)*(?-i:[A-Z])?)"
+)
+
+# Characters that separate a caption's number from its title.
+_SEPARATOR = r"[.:(|\u2014\u2013-]"
 
 # ---------------------------------------------------------------------------
 # Figure caption patterns
 # ---------------------------------------------------------------------------
 
 _FIG_CAPTION_RE = re.compile(
-    rf"^(?:Figure|Fig\.?)\s+{_NUM_GROUP}\s*[.:(\u2014\u2013-]",
+    rf"^(?:Figure|Fig\.?)\s+{_NUM_GROUP}\s*{_SEPARATOR}",
     re.IGNORECASE,
 )
 
@@ -41,17 +48,23 @@ _FIG_LABEL_ONLY_RE = re.compile(
 # ---------------------------------------------------------------------------
 
 _TABLE_CAPTION_RE = re.compile(
-    rf"^(?:\*\*)?(?:Table|Tab\.)\s+{_NUM_GROUP}\s*[.:(\u2014\u2013-]",
+    rf"^(?:\*\*)?(?:Table|Tab\.)(?:\s+|(?=\d)){_NUM_GROUP}\s*{_SEPARATOR}",
     re.IGNORECASE,
 )
 
 _TABLE_CAPTION_RE_RELAXED = re.compile(
-    rf"^(?:\*\*)?(?:Table|Tab\.)\s+{_NUM_GROUP}\s+\S",
+    rf"^(?:\*\*)?(?:Table|Tab\.)(?:\s+|(?=\d)){_NUM_GROUP}\s+\S",
     re.IGNORECASE,
 )
 
 _TABLE_LABEL_ONLY_RE = re.compile(
-    rf"^(?:\*\*)?(?:Table|Tab\.?)\s+{_NUM_GROUP}\s*$",
+    rf"^(?:\*\*)?(?:Table|Tab\.?)(?:\s+|(?=\d)){_NUM_GROUP}\s*$",
+    re.IGNORECASE,
+)
+
+# Match a table title that starts with a capital letter, or a note that the table continues.
+_TABLE_TITLE_RE = re.compile(
+    rf"^(?:\*\*)?(?:Table|Tab\.)(?:\s+|(?=\d)){_NUM_GROUP}\s+(?:(?-i:[A-Z])|continued\b)",
     re.IGNORECASE,
 )
 
@@ -62,14 +75,16 @@ _TABLE_BARE_LABEL_RE = re.compile(r"^(?:TABLE|Table)$")
 # Supplementary prefix (stripped before caption matching)
 # ---------------------------------------------------------------------------
 
-_SUPP_PREFIX_RE = re.compile(r"^(?:supplementary|suppl?\.?)\s+", re.IGNORECASE)
+_SUPP_PREFIX_RE = re.compile(
+    r"^(?:supplementa(?:ry|l)|suppl?\.?|extended\s+data)\s+", re.IGNORECASE,
+)
 
 # ---------------------------------------------------------------------------
 # Caption number extraction (for parsed number field)
 # ---------------------------------------------------------------------------
 
 _CAPTION_NUM_PARSE_RE = re.compile(
-    rf"(?:Figure|Fig\.?|Table|Tab\.?)\s+{_NUM_GROUP}",
+    rf"(?:Figure|Fig\.?|Table|Tab\.?)(?:\s+|(?=\d)){_NUM_GROUP}",
     re.IGNORECASE,
 )
 
@@ -183,47 +198,67 @@ def _text_from_line_onward(block: dict, start_line_idx: int) -> str:
     return text.strip()
 
 
+def _line_text(line: dict) -> str:
+    """Return the text of a line without surrounding whitespace."""
+    return "".join(span.get("text", "") for span in line.get("spans", [])).strip()
+
+
+def _is_in_any(bbox: tuple[float, float, float, float], boxes: Sequence) -> bool:
+    """Return True if the center of a box is inside any of the other boxes."""
+    x, y = (bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2
+    return any(x0 <= x <= x1 and y0 <= y <= y1 for x0, y0, x1, y1 in boxes)
+
+
 def _scan_lines_for_caption(
     block: dict,
     prefix_re: re.Pattern,
     relaxed_re: re.Pattern | None,
     label_only_re: re.Pattern | None,
-) -> str | None:
-    """Scan individual lines of a block for a caption pattern.
+    caption_boxes: Sequence = (),
+    from_ocr: bool = False,
+) -> int | None:
+    """Find a caption that starts after the first line of a block.
 
-    When PyMuPDF merges preceding text into the same block as a caption,
-    the block-start regex fails. This scans each line and returns text
-    from the first matching line onward.
+    Look for a caption in the first five lines. After them, accept only a line that
+    follows a blank line, or that is in a caption box from the layout step. Accept any line
+    of OCR text because Tesseract merges captions into the text around them.
 
-    Returns caption text or None.
+    Parameters
+    ----------
+    block : dict
+        Text block from ``page.get_text("dict")``.
+    prefix_re, relaxed_re, label_only_re : re.Pattern
+        Patterns for a label with a separator, a label with a title, and a label alone.
+    caption_boxes : sequence of tuple of float
+        Caption boxes from the layout step, in page coordinates.
+    from_ocr : bool
+        True if the text is from OCR.
+
+    Returns
+    -------
+    int or None
+        Index of the first line of the caption, or None if there is none.
     """
     lines = block.get("lines", [])
-    if len(lines) < 2:
-        return None  # single-line block already tested at block level
-
-    # Only scan first 5 lines -- captions merged with axis labels are
-    # always near block start. Body text references buried deep in a
-    # paragraph (line 20+) are not captions.
-    max_scan = min(5, len(lines))
-    for line_idx in range(1, max_scan):  # skip line 0 (already tested)
-        line = lines[line_idx]
-        line_text = ""
-        for span in line.get("spans", []):
-            line_text += span.get("text", "")
-        line_text = line_text.strip()
-        if not line_text:
+    for i, line in enumerate(lines[1:], start=1):
+        check_line = _SUPP_PREFIX_RE.sub("", _line_text(line))
+        in_caption_box = "bbox" in line and _is_in_any(line["bbox"], caption_boxes)
+        is_anywhere = from_ocr or in_caption_box or not _line_text(lines[i - 1])
+        if i >= 5 and not is_anywhere:
             continue
-
-        check_line = _SUPP_PREFIX_RE.sub("", line_text)
         if prefix_re.match(check_line):
-            return _text_from_line_onward(block, line_idx)
+            return i
         if label_only_re and label_only_re.match(check_line):
-            return _text_from_line_onward(block, line_idx)
+            return i
         if relaxed_re and relaxed_re.match(check_line):
-            sub_block = {"lines": lines[line_idx:]}
-            if _block_has_label_font_change(sub_block) or _block_is_bold(sub_block):
-                return _text_from_line_onward(block, line_idx)
-
+            sub_block = {"lines": lines[i:]}
+            if (
+                in_caption_box
+                or _block_has_label_font_change(sub_block)
+                or _block_is_bold(sub_block)
+                or (from_ocr and _TABLE_TITLE_RE.match(check_line))
+            ):
+                return i
     return None
 
 
@@ -264,30 +299,34 @@ def find_all_captions(
     *,
     include_figures: bool = True,
     include_tables: bool = True,
+    caption_boxes: Sequence = (),
+    from_ocr: bool = False,
 ) -> list[DetectedCaption]:
     """Find all table and figure captions on a page.
 
     Scans page text blocks for caption patterns. Uses relaxed regex with
     font-change confirmation (3 structural signals: font change, label on
-    own line, bold block).
+    own line, bold block), or a caption box from the layout step. Also accepts
+    a table label followed by a capital letter, so check that each table
+    caption has a table.
 
     Args:
         page: A pymupdf Page object.
         include_figures: Whether to look for figure captions.
         include_tables: Whether to look for table captions.
+        caption_boxes: Caption boxes from the layout step, in page coordinates.
+        from_ocr: Whether the page's text is from OCR.
 
     Returns:
         All detected captions sorted by y-position (top to bottom).
     """
-    text_dict = page.get_text("dict")
+    text_dict = page.get_text("dict", flags=pymupdf.TEXTFLAGS_TEXT)
     results: list[DetectedCaption] = []
 
     for block in text_dict.get("blocks", []):
         if block.get("type") != 0:
             continue
         block_bbox = block.get("bbox", (0, 0, 0, 0))
-        y_center = (block_bbox[1] + block_bbox[3]) / 2
-
         block_text = ""
         for line in block.get("lines", []):
             for span in line.get("spans", []):
@@ -310,6 +349,7 @@ def find_all_captions(
 
             matched = False
             caption_text = block_text
+            caption_bbox = tuple(block_bbox)
 
             if prefix_re.match(check_text):
                 matched = True
@@ -320,6 +360,8 @@ def find_all_captions(
                     _block_has_label_font_change(block)
                     or (label_only_re and _block_label_on_own_line(block, label_only_re))
                     or _block_is_bold(block)
+                    or _is_in_any(block_bbox, caption_boxes)
+                    or (caption_type == "table" and _TABLE_TITLE_RE.match(check_text))
                 ):
                     matched = True
 
@@ -332,16 +374,22 @@ def find_all_captions(
                 matched = True
 
             if not matched:
-                scanned = _scan_lines_for_caption(block, prefix_re, relaxed_re, label_only_re)
-                if scanned:
-                    caption_text = scanned
+                start = _scan_lines_for_caption(
+                    block, prefix_re, relaxed_re, label_only_re, caption_boxes, from_ocr,
+                )
+                if start is not None:
+                    caption_text = _text_from_line_onward(block, start)
                     matched = True
+                    line_boxes = [ln["bbox"] for ln in block["lines"][start:] if "bbox" in ln]
+                    if line_boxes:
+                        x0s, y0s, x1s, y1s = zip(*line_boxes)
+                        caption_bbox = (min(x0s), min(y0s), max(x1s), max(y1s))
 
             if matched:
                 results.append(DetectedCaption(
                     text=caption_text,
-                    bbox=tuple(block_bbox),
-                    y_center=y_center,
+                    bbox=caption_bbox,
+                    y_center=(caption_bbox[1] + caption_bbox[3]) / 2,
                     caption_type=caption_type,
                     number=_parse_caption_number(caption_text),
                 ))

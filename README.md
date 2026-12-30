@@ -5,7 +5,7 @@ Semantic search over a Zotero library. PDFs are extracted (text, tables, figures
 ## What it extracts
 
 - **Text** — section-aware chunks with overlap, classified by document section (abstract, methods, results, etc.)
-- **Tables** — vision-based extraction via Claude Haiku 5.5. Each table is rendered to an image and transcribed to structured markdown (headers, rows, footnotes). Table extraction is vision-only: with vision disabled, or without an Anthropic key, no tables are extracted. In the page text you find an extracted table's caption instead of its cells. Install Tesseract to extract tables printed sideways on scanned pages.
+- **Tables** — vision-based extraction via Claude Haiku 5.5. Tables come from "Table N" captions and from the page layout, so uncaptioned tables are included. Each candidate is rendered to an image and transcribed to structured markdown (headers, rows, footnotes), or rejected if the image shows no table. Table extraction is vision-only: with vision disabled, or without an Anthropic key, no tables are extracted. In the page text you find an extracted table's caption instead of its cells. Install Tesseract to extract tables printed sideways on scanned pages.
 - **Figures** — detected with captions, extracted as PNGs, searchable by caption text.
 
 ## Requirements
