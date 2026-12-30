@@ -1,6 +1,8 @@
-"""Tests for reference matcher."""
-from deep_zotero._reference_matcher import match_references, get_reference_context
-from deep_zotero.models import Chunk, ExtractedTable, ExtractedFigure
+"""Tests for linking tables and figures to the text."""
+import pytest
+
+from deep_zotero._reference_matcher import link_references
+from deep_zotero.models import Chunk, ExtractedFigure, ExtractedTable
 
 
 def _make_chunks(texts_with_pages):
@@ -19,71 +21,66 @@ def _make_chunks(texts_with_pages):
     return chunks, "\n".join(t for t, _ in texts_with_pages)
 
 
-def test_match_references_finds_table():
-    """match_references maps Table 1 to the chunk containing 'Table 1'."""
-    chunks, full_md = _make_chunks([
-        ("Introduction to the paper.", 1),
-        ("As shown in Table 1, the results are significant.", 2),
-        ("Conclusion of the paper.", 3),
-    ])
-    tables = [ExtractedTable(
-        page_num=2, table_index=0, bbox=(0, 0, 1, 1),
-        headers=["A"], rows=[["1"]], caption="Table 1. Results summary",
-    )]
-    ref_map = match_references(full_md, chunks, tables, [])
-    assert ("table", 1) in ref_map
-    assert ref_map[("table", 1)] == 1  # chunk_index 1 contains "Table 1"
+def _table(number, page_num=1):
+    return ExtractedTable(
+        page_num=page_num, table_index=0, bbox=(0, 0, 1, 1), headers=["A"], rows=[["1"]], number=number,
+    )
 
 
-def test_match_references_finds_figure():
-    """match_references maps Figure 1 to the chunk containing 'Figure 1'."""
-    chunks, full_md = _make_chunks([
-        ("Introduction.", 1),
-        ("Figure 1 shows the architecture.", 2),
-        ("Methods section.", 3),
-    ])
-    figures = [ExtractedFigure(
-        page_num=2, figure_index=0, bbox=(0, 0, 1, 1),
-        caption="Figure 1. System architecture",
-    )]
-    ref_map = match_references(full_md, chunks, [], figures)
-    assert ("figure", 1) in ref_map
-    assert ref_map[("figure", 1)] == 1
+def _link(texts_with_pages, *, tables=(), figures=()):
+    chunks, full_markdown = _make_chunks(texts_with_pages)
+    link_references(full_markdown, chunks, list(tables), list(figures))
 
 
-def test_fallback_uses_page_number():
-    """Unreferenced items fall back to page-based chunk estimate."""
-    chunks, full_md = _make_chunks([
-        ("Page one content.", 1),
-        ("Page two content.", 2),
-        ("Page three content.", 3),
-    ])
-    # Table on page 2, but no "Table 1" text anywhere in markdown
-    tables = [ExtractedTable(
-        page_num=2, table_index=0, bbox=(0, 0, 1, 1),
-        headers=["A"], rows=[["1"]], caption="Table 1. Data",
-    )]
-    ref_map = match_references(full_md, chunks, tables, [])
-    assert ("table", 1) in ref_map
-    assert ref_map[("table", 1)] == 1  # chunk_index 1 is on page 2
+@pytest.mark.parametrize("number, mention", [
+    ("1", "As shown in Table 1, the results are significant."),
+    ("II", "TABLE II lists the results."),
+    ("A1", "See Table A1."),
+    ("13.2", "See Table 13.2."),
+    ("4", "See Tables 4 and 5."),
+    ("4", "See Tab. 4a."),
+])
+def test_table_is_linked_to_the_text_that_mentions_its_number(number, mention):
+    table = _table(number)
+    _link([("Introduction.", 1), (mention, 2), ("Conclusion.", 3)], tables=[table])
+
+    assert table.reference_chunk == 1
+    assert table.reference_context == mention
 
 
-def test_get_reference_context_returns_chunk_text():
-    """get_reference_context returns the text of the referencing chunk."""
-    chunks, full_md = _make_chunks([
-        ("Introduction.", 1),
-        ("As shown in Table 1, results are great.", 2),
-    ])
-    ref_map = {("table", 1): 1}
-    ctx = get_reference_context(full_md, chunks, ref_map, "table", 1)
-    assert ctx is not None
-    assert "Table 1" in ctx
+@pytest.mark.parametrize("number, mention", [
+    ("1", "See Table 12."), ("1", "See Table 1.2."), ("I", "See Table II."), ("1", "See Table A1."),
+    ("1", "See Figure 1."),
+])
+def test_another_number_is_not_a_mention(number, mention):
+    table = _table(number)
+    _link([("Introduction.", 1), (mention, 2)], tables=[table])
+
+    assert table.reference_chunk == 0
 
 
-def test_empty_chunks_returns_empty_map():
-    """Empty chunks list returns empty map."""
-    ref_map = match_references("some text", [], [], [])
-    assert ref_map == {}
+@pytest.mark.parametrize("mention", ["Figure 3 shows it.", "(Fig. 3)", "Figs. 3 and 4", "Fig 3b"])
+def test_figure_is_linked_to_the_text_that_mentions_its_number(mention):
+    figure = ExtractedFigure(page_num=1, figure_index=0, bbox=(0, 0, 1, 1), caption="Fig. 3. Plot", number="3")
+    _link([("Introduction.", 1), (mention, 2)], figures=[figure])
+
+    assert figure.reference_chunk == 1
+
+
+@pytest.mark.parametrize("number", ["1", ""])
+def test_table_without_a_mention_is_linked_to_its_page(number):
+    table = _table(number, page_num=2)
+    _link([("Page one.", 1), ("Page two.", 2), ("More of page two.", 2)], tables=[table])
+
+    assert table.reference_chunk == 1
+
+
+def test_no_text_leaves_a_table_without_a_link():
+    table = _table("1")
+    link_references("", [], [table], [])
+
+    assert table.reference_chunk == -1
+    assert table.reference_context is None
 
 
 def test_figure_searchable_text_includes_context():
@@ -106,14 +103,3 @@ def test_figure_searchable_text_without_context():
     )
     text = fig.to_searchable_text()
     assert text == "Figure 1. Architecture diagram"
-
-
-def test_table_has_reference_context_field():
-    """ExtractedTable should have reference_context field."""
-    table = ExtractedTable(
-        page_num=1, table_index=0, bbox=(0, 0, 1, 1),
-        headers=["A"], rows=[["1"]],
-        caption="Table 1. Results",
-        reference_context="Table 1 summarizes the key findings.",
-    )
-    assert table.reference_context == "Table 1 summarizes the key findings."

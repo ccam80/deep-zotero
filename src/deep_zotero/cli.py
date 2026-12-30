@@ -8,6 +8,28 @@ from .indexer import Indexer
 from .zotero_api import ZoteroUnavailableError
 
 
+def _update_visuals(indexer: Indexer, args: argparse.Namespace) -> int:
+    """Update the selected papers' figures and tables, print a summary and return the exit code."""
+    try:
+        results = indexer.update_visuals(
+            limit=args.limit, item_key=args.item_key, title_pattern=args.title,
+        )
+    except (ZoteroUnavailableError, ValueError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+
+    updated = [r for r in results if r.status == "indexed"]
+    others = [r for r in results if r.status != "indexed"]
+    print("\nUpdate complete:")
+    print(f"  Papers updated: {len(updated)}")
+    print(f"  Figures:        {sum(r.n_figures for r in updated)}")
+    print(f"  Tables:         {sum(r.n_tables for r in updated)}")
+    print(f"  Not updated:    {len(others)}")
+    for r in others:
+        print(f"    {r.item_key}: {r.reason}")
+    return 1 if any(r.status == "failed" for r in results) else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="deep-zotero-index",
@@ -31,7 +53,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--no-vision", action="store_true",
-        help="Disable vision-based table extraction even if configured",
+        help="Index text only, without figures and tables",
+    )
+    parser.add_argument(
+        "--update-visuals", action="store_true",
+        help="Extract figures and tables again for indexed papers that need it, "
+             "and keep their text, instead of indexing",
     )
     parser.add_argument(
         "--config", type=str, default=None,
@@ -43,6 +70,8 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     args = parser.parse_args(argv)
+    if args.update_visuals and (args.force or args.no_vision):
+        parser.error("--update-visuals cannot be combined with --force or --no-vision")
 
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
@@ -60,6 +89,8 @@ def main(argv: list[str] | None = None) -> int:
         config.vision_enabled = False
 
     indexer = Indexer(config)
+    if args.update_visuals:
+        return _update_visuals(indexer, args)
     try:
         result = indexer.index_all(
             force_reindex=args.force,

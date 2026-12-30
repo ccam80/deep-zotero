@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from .feature_extraction.sideways import SidewaysRegion
     from .indexer import IndexResult
 
 # Section detection confidence levels
@@ -51,6 +52,25 @@ class PageExtraction:
 
 
 @dataclass
+class TextBox:
+    """Place in a page's markdown of the text from one layout box."""
+    start: int
+    end: int
+    box_class: str
+    bbox: tuple[float, float, float, float]
+
+
+@dataclass
+class PendingVisionWork:
+    """Document waiting for the vision model to locate and read its figures and tables."""
+    pdf_path: Path
+    images_dir: Path | None = None  # Folder for the figure images, or None to save none
+    pages: list[PageExtraction] = field(default_factory=list)
+    text_boxes: dict[int, list[TextBox]] = field(default_factory=dict)  # By page number
+    sideways: dict[int, SidewaysRegion] = field(default_factory=dict)  # By page number
+
+
+@dataclass
 class DocumentExtraction:
     """Complete extraction results for a PDF."""
     pages: list[PageExtraction]
@@ -62,7 +82,8 @@ class DocumentExtraction:
     quality_grade: str
     completeness: ExtractionCompleteness | None = None
     vision_details: list[dict] | None = None
-    pending_vision: object | None = field(default=None, repr=False)
+    pending_vision: PendingVisionWork | None = field(default=None, repr=False)
+    failed_pages: list[int] = field(default_factory=list)  # Pages without a vision answer
 
 
 @dataclass
@@ -73,7 +94,9 @@ class ExtractedFigure:
     bbox: tuple[float, float, float, float]
     caption: str | None  # None for orphaned figures (no caption found)
     image_path: Path | None = None  # Path to saved PNG
+    number: str = ""  # As printed in the caption, such as "4", "II" or "A1"
     reference_context: str | None = None
+    reference_chunk: int = -1  # Index of the text chunk in which it is mentioned, or -1
 
     def to_searchable_text(self) -> str:
         """Return text for embedding."""
@@ -88,18 +111,15 @@ class ExtractedFigure:
 
 @dataclass
 class ExtractionCompleteness:
-    """Measures what was captured vs what exists in the document."""
+    """Counts of what was extracted from a document and what could not be read."""
     text_pages: int
     empty_pages: int
     ocr_pages: int
     figures_found: int
-    figure_captions_found: int      # unique figure numbers from caption blocks on pages
-    figures_missing: int            # captions_found - figures_found
     tables_found: int
-    table_captions_found: int       # unique table numbers from caption blocks on pages
-    tables_missing: int             # captions_found - tables_found
-    figures_with_captions: int = 0  # extracted figures that have a caption assigned
-    tables_with_captions: int = 0   # extracted tables that have a caption assigned
+    tables_unread: int = 0         # Tables that were located but not transcribed
+    failed_pages: int = 0          # Pages without a vision answer
+    tables_with_captions: int = 0
     sections_identified: int = 0
     unknown_sections: int = 0
     has_abstract: bool = False
@@ -108,76 +128,33 @@ class ExtractionCompleteness:
     encoding_artifact_captions: int = 0
     tables_1x1: int = 0
     duplicate_captions: int = 0
-    figure_number_gaps: list[str] = field(default_factory=list)
-    table_number_gaps: list[str] = field(default_factory=list)
-    unmatched_figure_captions: list[str] = field(default_factory=list)  # caption numbers on pages not on any figure
-    unmatched_table_captions: list[str] = field(default_factory=list)   # caption numbers on pages not on any table
 
     @property
     def grade(self) -> str:
-        """Letter grade based on extraction completeness.
+        """Return a letter grade for the completeness of the extraction.
 
-        F: no text, or 2+ fields completely missed
-        D: any single field completely missed
-        C: >20% of figures or tables lack captions
-        B: some missing but <=20%
-        A: nothing missing, has sections
+        Take the larger of the share of tables that were not transcribed and the share of
+        pages without a vision answer.
 
-        Fields: table captions, figure captions, figures, tables.
-        A field is "completely missed" when we have evidence it should
-        exist (objects found or captions found) but the other side is zero.
+        F: no text
+        D: more than half missing
+        C: more than 20% missing
+        B: some missing, or no sections found
+        A: nothing missing
         """
         if self.text_pages == 0:
             return "F"
-
-        # Count completely missed fields
-        missed_fields = 0
-        if self.tables_found > 0 and self.tables_with_captions == 0:
-            missed_fields += 1  # table captions completely missed
-        if self.figures_found > 0 and self.figures_with_captions == 0:
-            missed_fields += 1  # figure captions completely missed
-        if self.figure_captions_found > 0 and self.figures_found == 0:
-            missed_fields += 1  # figures completely missed
-        if self.table_captions_found > 0 and self.tables_found == 0:
-            missed_fields += 1  # tables completely missed
-
-        if missed_fields >= 2:
-            return "F"
-        if missed_fields >= 1:
+        n_tables = self.tables_found + self.tables_unread
+        n_pages = self.text_pages + self.empty_pages
+        missing = max(
+            self.tables_unread / n_tables if n_tables else 0.0, self.failed_pages / n_pages,
+        )
+        if missing > 0.5:
             return "D"
-
-        # Check for any missing items
-        uncaptioned_figs = self.figures_found - self.figures_with_captions
-        uncaptioned_tabs = self.tables_found - self.tables_with_captions
-        any_missing = (
-            self.figures_missing > 0
-            or self.tables_missing > 0
-            or uncaptioned_figs > 0
-            or uncaptioned_tabs > 0
-        )
-
-        if not any_missing and self.sections_identified > 0:
-            return "A"
-
-        # >20% captions missing in any field → C
-        fig_caption_rate = (
-            self.figures_with_captions / self.figures_found
-            if self.figures_found > 0 else 1.0
-        )
-        tab_caption_rate = (
-            self.tables_with_captions / self.tables_found
-            if self.tables_found > 0 else 1.0
-        )
-
-        if fig_caption_rate < 0.8 or tab_caption_rate < 0.8:
+        if missing > 0.2:
             return "C"
+        return "A" if missing == 0 and self.sections_identified > 0 else "B"
 
-        return "B"
-
-
-# =============================================================================
-# CHUNKING MODELS
-# =============================================================================
 
 @dataclass
 class Chunk:
@@ -216,7 +193,10 @@ class ExtractedTable:
     caption: str | None = ""                   # Detected caption text (None for orphans)
     caption_position: str = ""                 # "above" | "below" | ""
     footnotes: str = ""                        # Footnote text stripped from bottom rows
+    number: str = ""                           # As printed in the caption, such as "4", "II" or "A1"
+    continues_previous: bool = False           # True if it continues a table from the previous page
     reference_context: str | None = None
+    reference_chunk: int = -1                  # Index of the text chunk in which it is mentioned, or -1
     artifact_type: str | None = None           # None=real data, else layout artifact tag
     extraction_strategy: str = ""               # which multi-strategy winner produced cell text
 

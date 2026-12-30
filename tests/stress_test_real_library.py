@@ -22,7 +22,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 import shutil
 import sqlite3
 import sys
@@ -32,7 +31,6 @@ import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from deep_zotero.feature_extraction.captions import find_all_captions
 from deep_zotero.feature_extraction.debug_db import (
     clear_vision_results,
     create_extended_tables,
@@ -638,23 +636,18 @@ def run_stress_test():
                 vision_api=vision_api,
             )
             t_extract = time.perf_counter() - t0
-            n_pending = len(extraction.pending_vision.specs) if extraction.pending_vision else 0
             print(
                 f"{t_extract:.1f}s | {len(extraction.pages)}pp | "
                 f"{len(extraction.figures)}fig | "
-                f"{n_pending} table specs pending"
+                f"{len(extraction.pages)} pages for vision"
             )
             doc_data[item.item_key] = (extraction, item, short_name, gt, t_extract)
 
         # --- Phase 2b: Resolve vision batch (one API call for ALL papers) ---
         if vision_api:
-            from deep_zotero.pdf_processor import resolve_pending_vision
-            total_specs = sum(
-                len(ext.pending_vision.specs)
-                for ext, _, _, _, _ in doc_data.values()
-                if ext.pending_vision
-            )
-            print(f"\n  Resolving vision batch: {total_specs} tables across {len(doc_data)} papers...")
+            from deep_zotero.visuals import resolve_pending_vision
+            n_pages = sum(len(ext.pages) for ext, *_ in doc_data.values())
+            print(f"\n  Resolving vision batch: {n_pages} pages across {len(doc_data)} papers...")
             t_vision = time.perf_counter()
             resolve_pending_vision(
                 {k: v[0] for k, v in doc_data.items()},
@@ -664,10 +657,7 @@ def run_stress_test():
             print(f"  Vision batch resolved in {t_vision:.1f}s")
 
         # --- Phase 2c: Index each document (chunk, store, report) ---
-        from deep_zotero._reference_matcher import match_references, get_reference_context
-        from deep_zotero.pdf_processor import SYNTHETIC_CAPTION_PREFIX
-        _TAB_NUM_RE = re.compile(r"(?:Table|Tab\.?)\s+(\d+)", re.IGNORECASE)
-        _FIG_NUM_RE = re.compile(r"(?:Figure|Fig\.?)\s+(\d+)", re.IGNORECASE)
+        from deep_zotero._reference_matcher import link_references
 
         for item_key, (extraction, item, short_name, gt, t_extract) in doc_data.items():
             # Chunk
@@ -701,28 +691,16 @@ def run_stress_test():
             # Store text chunks
             store.add_chunks(item.item_key, doc_meta, chunks)
 
-            # Build reference map and enrich tables/figures with body-text context
-            ref_map = match_references(extraction.full_markdown, chunks, extraction.tables, extraction.figures)
-            for table in extraction.tables:
-                if table.caption and not table.caption.startswith(SYNTHETIC_CAPTION_PREFIX):
-                    m_cap = _TAB_NUM_RE.search(table.caption)
-                    if m_cap:
-                        ctx = get_reference_context(extraction.full_markdown, chunks, ref_map, "table", int(m_cap.group(1)))
-                        table.reference_context = ctx
-            for fig in extraction.figures:
-                if fig.caption and not fig.caption.startswith(SYNTHETIC_CAPTION_PREFIX):
-                    m_cap = _FIG_NUM_RE.search(fig.caption)
-                    if m_cap:
-                        ctx = get_reference_context(extraction.full_markdown, chunks, ref_map, "figure", int(m_cap.group(1)))
-                        fig.reference_context = ctx
+            # Link tables and figures to the text in which they are mentioned
+            link_references(extraction.full_markdown, chunks, extraction.tables, extraction.figures)
 
             # Store tables
             if extraction.tables:
-                store.add_tables(item.item_key, doc_meta, extraction.tables, ref_map=ref_map)
+                store.add_tables(item.item_key, doc_meta, extraction.tables)
 
             # Store figures
             if extraction.figures:
-                store.add_figures(item.item_key, doc_meta, extraction.figures, ref_map=ref_map)
+                store.add_figures(item.item_key, doc_meta, extraction.figures)
 
             extractions[item.item_key] = (extraction, chunks, item, gt, short_name)
 
@@ -739,10 +717,10 @@ def run_stress_test():
             # Build extraction summary for report
             comp = extraction.completeness
             issues_parts = []
-            if comp and comp.figures_missing > 0:
-                issues_parts.append(f"{comp.figures_missing} figs missing")
-            if comp and comp.tables_missing > 0:
-                issues_parts.append(f"{comp.tables_missing} tabs missing")
+            if comp and comp.failed_pages > 0:
+                issues_parts.append(f"{comp.failed_pages} pages failed")
+            if comp and comp.tables_unread > 0:
+                issues_parts.append(f"{comp.tables_unread} tabs unread")
             if comp and comp.unknown_sections > 0:
                 issues_parts.append(f"{comp.unknown_sections} unknown sections")
             if not any(s.label == "abstract" for s in extraction.sections):
@@ -860,68 +838,31 @@ def run_stress_test():
                     short_name,
                     comp.grade in ("A", "B"),
                     f"Grade: {comp.grade} | "
-                    f"Figs: {comp.figures_found} found / {comp.figure_captions_found} captioned / {comp.figures_missing} missing | "
-                    f"Tables: {comp.tables_found} found / {comp.table_captions_found} captioned / {comp.tables_missing} missing"
+                    f"Figs: {comp.figures_found} found | "
+                    f"Tables: {comp.tables_found} found / {comp.tables_unread} unread | "
+                    f"Pages without a vision answer: {comp.failed_pages}"
                     + artifact_note,
                     severity="MAJOR" if comp.grade in ("D", "F") else "MINOR",
                 )
 
-                # --- 3d.1: Missing figures (captions found, no image extracted) ---
-                if comp.figures_missing > 0:
+                # --- 3d.1: Tables located but not transcribed ---
+                if comp.tables_unread > 0:
                     report.add(
-                        "missing-figures",
+                        "unread-tables",
                         short_name,
                         False,
-                        f"{comp.figures_missing} figure(s) have captions but no extracted image. "
-                        f"Captions found: {comp.figure_captions_found}, figures extracted: {comp.figures_found}",
+                        f"{comp.tables_unread} table(s) were located but not transcribed.",
                         severity="MAJOR",
                     )
 
-                # --- 3d.2: Missing tables (captions found, no table extracted) ---
-                if comp.tables_missing > 0:
-                    report.add(
-                        "missing-tables",
-                        short_name,
-                        False,
-                        f"{comp.tables_missing} table(s) have captions but no extracted content. "
-                        f"Captions found: {comp.table_captions_found}, tables extracted: {comp.tables_found}",
-                        severity="MAJOR",
-                    )
-
-                # --- 3d.3: Orphan figures (extracted but no caption matched) ---
-                orphan_figs = comp.figures_found - comp.figures_with_captions
-                if orphan_figs > 0:
-                    report.add(
-                        "orphan-figures",
-                        short_name,
-                        False,
-                        f"{orphan_figs} figure(s) extracted without a real caption. "
-                        f"Unmatched caption numbers: {comp.unmatched_figure_captions or 'none'}",
-                        severity="MAJOR",
-                    )
-
-                # --- 3d.4: Orphan tables (extracted but no caption matched) ---
+                # --- 3d.2: Tables without a caption ---
                 orphan_tabs = comp.tables_found - comp.tables_with_captions
                 if orphan_tabs > 0:
                     report.add(
                         "orphan-tables",
                         short_name,
                         False,
-                        f"{orphan_tabs} table(s) extracted without a real caption. "
-                        f"Unmatched caption numbers: {comp.unmatched_table_captions or 'none'}",
-                        severity="MAJOR",
-                    )
-
-                # --- 3d.5: Unmatched captions (caption on page, not on any object) ---
-                unmatched = comp.unmatched_figure_captions + comp.unmatched_table_captions
-                if unmatched:
-                    report.add(
-                        "unmatched-captions",
-                        short_name,
-                        False,
-                        f"Caption numbers found on pages but not matched to any extracted object: "
-                        f"figures={comp.unmatched_figure_captions or 'none'}, "
-                        f"tables={comp.unmatched_table_captions or 'none'}",
+                        f"{orphan_tabs} table(s) extracted without a caption.",
                         severity="MAJOR",
                     )
 
@@ -973,18 +914,6 @@ def run_stress_test():
                     comp.encoding_artifact_captions == 0,
                     f"{comp.encoding_artifact_captions} captions with encoding artifacts",
                     severity="MINOR",
-                )
-
-            # --- 3k: Caption number continuity ---
-            if comp:
-                gaps = comp.figure_number_gaps + comp.table_number_gaps
-                report.add(
-                    "caption-number-continuity",
-                    short_name,
-                    len(gaps) == 0,
-                    f"Figure gaps: {comp.figure_number_gaps or 'none'}, "
-                    f"Table gaps: {comp.table_number_gaps or 'none'}",
-                    severity="MAJOR",
                 )
 
             # --- 3l: Duplicate captions ---
@@ -1520,20 +1449,13 @@ CREATE TABLE IF NOT EXISTS papers (
     quality_grade         TEXT,
     -- completeness fields (NULL when completeness unavailable)
     figures_found         INTEGER,
-    figures_with_captions INTEGER,
-    figures_missing       INTEGER,
-    figure_captions_found INTEGER,
     tables_found          INTEGER,
     tables_with_captions  INTEGER,
-    tables_missing        INTEGER,
-    table_captions_found  INTEGER,
+    tables_unread         INTEGER,
+    failed_pages          INTEGER,
     tables_1x1            INTEGER,
     encoding_artifact_captions INTEGER,
     duplicate_captions    INTEGER,
-    figure_number_gaps    TEXT,   -- JSON array of gap strings
-    table_number_gaps     TEXT,   -- JSON array of gap strings
-    unmatched_figure_captions TEXT, -- JSON array
-    unmatched_table_captions  TEXT, -- JSON array
     completeness_grade    TEXT,
     full_markdown         TEXT,   -- full extracted document text
     pdf_path              TEXT    -- path to source PDF (for debug viewer)
@@ -1674,7 +1596,7 @@ def write_debug_database(
         # --- paper row ---
         con.execute(
             """INSERT INTO papers VALUES (
-                ?,?,?,?,?,?,  ?,?,?,?,  ?,?,?,?,  ?,?,?,  ?,?,?,?,  ?,?,?
+                ?,?,?,?,?,?,  ?,  ?,?,?,?,  ?,?,?,  ?,?,?
             )""",
             (
                 item_key,
@@ -1685,20 +1607,13 @@ def write_debug_database(
                 extraction.quality_grade,
                 # completeness (may be None)
                 comp.figures_found if comp else None,
-                comp.figures_with_captions if comp else None,
-                comp.figures_missing if comp else None,
-                comp.figure_captions_found if comp else None,
                 comp.tables_found if comp else None,
                 comp.tables_with_captions if comp else None,
-                comp.tables_missing if comp else None,
-                comp.table_captions_found if comp else None,
+                comp.tables_unread if comp else None,
+                comp.failed_pages if comp else None,
                 comp.tables_1x1 if comp else None,
                 comp.encoding_artifact_captions if comp else None,
                 comp.duplicate_captions if comp else None,
-                json.dumps(comp.figure_number_gaps) if comp else None,
-                json.dumps(comp.table_number_gaps) if comp else None,
-                json.dumps(comp.unmatched_figure_captions) if comp else None,
-                json.dumps(comp.unmatched_table_captions) if comp else None,
                 comp.grade if comp else None,
                 extraction.full_markdown,
                 str(item.pdf_path) if item.pdf_path else None,
@@ -1982,7 +1897,8 @@ def run_vision_only(paper_filter: str | None, db_path: Path):
             print(f"ERROR: paper {paper_filter} not found in corpus")
             sys.exit(1)
 
-    from deep_zotero.pdf_processor import extract_document, resolve_pending_vision
+    from deep_zotero.pdf_processor import extract_document
+    from deep_zotero.visuals import resolve_pending_vision
 
     api_key = os.environ.get("ANTHROPIC_API_KEY")
     if not api_key:
@@ -2008,17 +1924,11 @@ def run_vision_only(paper_filter: str | None, db_path: Path):
             images_dir=Path(__file__).parent.parent / "_stress_test_figures" / item.item_key,
             vision_api=vision_api,
         )
-        n_pending = len(extraction.pending_vision.specs) if extraction.pending_vision else 0
-        print(f"{n_pending} vision specs")
+        print(f"{len(extraction.pages)} pages")
         doc_data[item.item_key] = (extraction, item, short_name, gt)
 
     # Resolve vision batch
-    total_specs = sum(
-        len(ext.pending_vision.specs)
-        for ext, _, _, _ in doc_data.values()
-        if ext.pending_vision
-    )
-    print(f"  Resolving vision batch: {total_specs} specs...")
+    print(f"  Resolving vision batch: {len(doc_data)} papers...")
     resolve_pending_vision(
         {k: v[0] for k, v in doc_data.items()},
         vision_api,

@@ -33,50 +33,33 @@ def real_papers_dir() -> Path:
 # Session-scoped extraction fixtures (run once, shared by all tests)
 # =============================================================================
 
-class _ReplayVisionAPI:
-    """Replays recorded raw responses through the real parser, so only the
-    network call is faked. An unrecorded table_id raises rather than returning
-    empty, which would silently restore the vacuous pass this prevents."""
-
-    def __init__(self, responses: dict[str, str]):
-        self._responses = responses
-        self.requested: list[str] = []
-
-    def extract_tables_batch(self, specs):
-        from deep_zotero.feature_extraction.vision_extract import parse_agent_response
-
-        out = []
-        for spec in specs:
-            self.requested.append(spec.table_id)
-            if spec.table_id not in self._responses:
-                raise KeyError(
-                    f"No recorded vision response for table_id {spec.table_id!r}. "
-                    f"The extraction pipeline asked for a table the fixture does "
-                    f"not have — caption detection or crop geometry has changed. "
-                    f"Re-record with: python tests/record_vision_fixtures.py\n"
-                    f"Recorded ids: {sorted(self._responses)}"
-                )
-            out.append(parse_agent_response(self._responses[spec.table_id], "transcriber"))
-        return out
-
-
 @pytest.fixture(scope="session")
-def replay_vision_api():
-    """Vision API stub backed by the recorded response fixture."""
+def replay_vision_api(tmp_path_factory):
+    """Return a VisionAPI that answers with the recorded responses."""
+    from deep_zotero.feature_extraction.vision_api import VisionAPI
+
     if not _VISION_RESPONSES.exists():
         pytest.fail(
             f"Missing vision response fixture: {_VISION_RESPONSES}. "
             f"Record it with: python tests/record_vision_fixtures.py"
         )
-    return _ReplayVisionAPI(json.loads(_VISION_RESPONSES.read_text(encoding="utf-8")))
+    recorded = json.loads(_VISION_RESPONSES.read_text(encoding="utf-8"))
+
+    class ReplayVisionAPI(VisionAPI):
+        def _submit_and_poll(self, requests, **_kwargs):
+            # Raise KeyError for a request without a recorded answer, so that the test fails.
+            return {request["custom_id"]: recorded[request["custom_id"]] for request in requests}
+
+    return ReplayVisionAPI("test-key", cost_log_path=tmp_path_factory.mktemp("vision") / "costs.json")
 
 
 @pytest.fixture(scope="session")
 def extracted_papers(replay_vision_api):
-    """Extract all fixture PDFs once per session, with tables. Keyed by filename."""
-    from deep_zotero.pdf_processor import extract_document, resolve_pending_vision
+    """Extract all fixture PDFs once per session, with figures and tables, by filename."""
+    from deep_zotero.pdf_processor import extract_document
+    from deep_zotero.visuals import resolve_pending_vision
 
-    # Resolved under PDF stems to match the recorded table_ids, remapped on return.
+    # Use the PDF stems as document keys because they are part of the recorded request IDs.
     extractions = {
         Path(name).stem: extract_document(_FIXTURES_DIR / name, vision_api=replay_vision_api)
         for name in _PAPER_NAMES

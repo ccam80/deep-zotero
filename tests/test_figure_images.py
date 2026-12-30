@@ -7,8 +7,7 @@ from unittest.mock import MagicMock, patch
 import pymupdf
 import pytest
 
-from deep_zotero.feature_extraction.methods.figure_detection import render_figure
-from deep_zotero.figure_images import own_image_path
+from deep_zotero.figure_images import own_image_path, render_figure
 from deep_zotero.indexer import Indexer
 from deep_zotero.models import (
     Chunk,
@@ -184,3 +183,19 @@ class TestOwnImagePath:
         assert own_image_path(tmp_path, "RED", str(shared)) == ""
         assert own_image_path(tmp_path, "RED", str(own.with_name("missing.png"))) == ""
         assert own_image_path(tmp_path, "RED", "") == ""
+
+
+class TestRenderFigure:
+    def test_image_shows_the_box(self, tmp_path: Path):
+        with pymupdf.open() as doc:
+            doc.new_page().draw_rect(BBOX, fill=(1, 0, 0), width=0)
+            path = render_figure(doc, 1, BBOX, tmp_path / "images", 0)
+
+        pix = pymupdf.Pixmap(str(path))
+        corners = [(1, 1), (pix.width - 2, pix.height - 2)]
+        assert [pix.pixel(x, y) for x, y in corners] == [(255, 0, 0)] * 2
+
+    def test_figure_on_a_missing_page_gives_no_path(self, tmp_path: Path):
+        with pymupdf.open() as doc:
+            doc.new_page()
+            assert render_figure(doc, 5, BBOX, tmp_path, 0) is None

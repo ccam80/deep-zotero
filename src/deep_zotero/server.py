@@ -725,8 +725,6 @@ def _get_table_reference_context(
     window: int,
 ) -> dict:
     """Find text that references a specific table and return with context."""
-    import re
-
     # Get the specific table's metadata
     table_chunk_id = f"{doc_id}_table_{table_page:04d}_{table_index:02d}"
     table_results = store.collection.get(
@@ -765,24 +763,8 @@ def _get_table_reference_context(
             "merged_text": "",
         }
 
-    # Extract table number from caption (e.g., "Table 1: Results" -> "1")
-    table_num_match = re.search(r"Table\s*(\d+|[IVXLCDM]+)", table_caption, re.IGNORECASE)
-    if table_num_match:
-        table_ref = table_num_match.group(0)  # "Table 1" or "Table I"
-    else:
-        # Fallback: search for any table reference near this page
-        table_ref = f"Table"
-
-    # Search text chunks for reference to this table
-    ref_pattern = re.compile(re.escape(table_ref), re.IGNORECASE)
-    matching_chunk_idx = None
-
-    for chunk_id, text, meta in zip(
-        text_results["ids"], text_results["documents"], text_results["metadatas"]
-    ):
-        if ref_pattern.search(text):
-            matching_chunk_idx = meta["chunk_index"]
-            break
+    chunk_index = table_meta.get("chunk_index", -1)
+    matching_chunk_idx = chunk_index if chunk_index >= 0 else None
 
     if matching_chunk_idx is None:
         # No reference found - return table metadata with note
@@ -852,14 +834,15 @@ def index_library(
     documents that are not in Zotero.
 
     To index papers you have just added to Zotero, pass their keys as item_key.
-    Pass a few keys per call, because you may wait 30 seconds or more per paper.
+    Pass a few keys per call, because you may wait 30 seconds or more per
+    paper, and a few minutes for the figures and tables.
 
     Args:
         force_reindex: Delete and rebuild index for all matching items
         limit: Maximum number of items to index (None = all)
         item_key: Index only this Zotero item key, or this list of keys
         title_pattern: Regex pattern to filter items by title (case-insensitive)
-        no_vision: Disable vision-based table extraction for this run
+        no_vision: Index text only for this run, without figures and tables
 
     Returns:
         Summary with counts of indexed/failed/skipped items, quality stats, and

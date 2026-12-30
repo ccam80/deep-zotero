@@ -1,19 +1,19 @@
-"""Tests for vision_api.py — sync conversion, _prepare_table, _build_request, extract_tables_batch."""
+"""Tests for vision_api.py."""
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pymupdf
 import pytest
 
+from deep_zotero.feature_extraction.page_vision import PageSpec
 from deep_zotero.feature_extraction.vision_api import (
     VisionAPI,
     TableVisionSpec,
-    _append_cost_entry,
     _CUSTOM_ID_RE,
     build_custom_id,
 )
@@ -54,49 +54,6 @@ def _valid_json_response() -> str:
         "footnotes": "",
         "recrop": {"needed": False, "bbox_pct": [0, 0, 100, 100]},
     })
-
-
-# ---------------------------------------------------------------------------
-# TestSyncConversion
-# ---------------------------------------------------------------------------
-
-class TestSyncConversion:
-
-    def test_no_asyncio_import(self):
-        """asyncio must not appear as an import in vision_api.py."""
-        import deep_zotero.feature_extraction.vision_api as mod
-        source_path = Path(mod.__file__)
-        source = source_path.read_text(encoding="utf-8")
-        # Check that 'import asyncio' is not present as a top-level import
-        assert "import asyncio" not in source, (
-            "vision_api.py must not import asyncio"
-        )
-
-    def test_poll_batch_is_not_coroutine(self):
-        """_poll_batch must be a regular function, not a coroutine."""
-        assert not asyncio.iscoroutinefunction(VisionAPI._poll_batch), (
-            "VisionAPI._poll_batch must not be an async def"
-        )
-
-    def test_append_cost_entry_is_not_coroutine(self):
-        """_append_cost_entry must be a regular function, not a coroutine."""
-        assert not asyncio.iscoroutinefunction(_append_cost_entry), (
-            "_append_cost_entry must not be an async def"
-        )
-
-    def test_init_no_concurrency_param(self):
-        """VisionAPI.__init__ must not accept a 'concurrency' parameter."""
-        with patch("deep_zotero.feature_extraction.vision_api.anthropic") as mock_anthropic:
-            mock_anthropic.Anthropic.return_value = MagicMock()
-            with pytest.raises(TypeError):
-                VisionAPI(api_key="test-key", concurrency=10)
-
-    def test_init_no_dpi_param(self):
-        """VisionAPI.__init__ must not accept a 'dpi' parameter."""
-        with patch("deep_zotero.feature_extraction.vision_api.anthropic") as mock_anthropic:
-            mock_anthropic.Anthropic.return_value = MagicMock()
-            with pytest.raises(TypeError):
-                VisionAPI(api_key="test-key", dpi=300)
 
 
 # ---------------------------------------------------------------------------
@@ -504,3 +461,149 @@ class TestCostAttribution:
         entries = json.loads(api._cost_log_path.read_text(encoding="utf-8"))
         assert entries[0]["table_id"] == "noname2__p8_t0"
         assert entries[0]["agent_role"] == "transcriber"
+
+
+class TestSubmitAndPoll:
+    @staticmethod
+    def _run(requests, **kwargs):
+        """Return the answers, the size of each batch, and the order of the API calls."""
+        api = _make_api()
+        batches, calls = [], []
+
+        def create(batch):
+            batches.append(list(batch))
+            calls.append("submit")
+            return str(len(batches) - 1)
+
+        def poll(batch_id, _count):
+            calls.append("poll")
+            return {r["custom_id"]: "ok" for r in batches[int(batch_id)]}
+
+        with patch.object(api, "_create_batch", create), patch.object(api, "_poll_batch", poll):
+            answers = api._submit_and_poll(requests, **kwargs)
+        return answers, [len(b) for b in batches], calls
+
+    def test_requests_are_split_by_size_and_all_submitted_before_waiting(self):
+        requests = [{"custom_id": f"r{i}", "params": "x" * 100} for i in range(5)]
+        size = len(json.dumps(requests[0]))
+
+        answers, sizes, calls = self._run(iter(requests), max_batch_bytes=2 * size)
+
+        assert sizes == [2, 2, 1]
+        assert calls == ["submit"] * 3 + ["poll"] * 3
+        assert set(answers) == {r["custom_id"] for r in requests}
+
+    def test_no_requests_make_no_batch(self):
+        assert self._run([]) == ({}, [], [])
+
+
+class TestLocateItems:
+    @pytest.fixture
+    def specs(self, tmp_path):
+        path = tmp_path / "paper.pdf"
+        with pymupdf.open() as doc:
+            for _ in range(2):
+                doc.new_page(width=600, height=800)
+            doc.save(str(path))
+        return [PageSpec(f"doc__page{n}", path, n) for n in (1, 2)]
+
+    @staticmethod
+    def _answer(box=(100, 200, 300, 400), caption="Fig. 1.\nA  plot", neighbours=False, zooms=()):
+        return json.dumps({
+            "items": [{
+                "kind": "figure", "box": box, "caption": caption, "caption_box": [],
+                "number": "1", "continues_previous": False,
+            }],
+            "see_neighbours": neighbours,
+            "zoom_boxes": list(zooms),
+        })
+
+    def test_boxes_are_returned_in_page_coordinates(self, specs):
+        api = _make_api()
+
+        def submit(requests):
+            answers = {}
+            for request in requests:
+                [image, _text] = request["params"]["messages"][0]["content"]
+                pixmap = pymupdf.Pixmap(base64.b64decode(image["source"]["data"]))
+                box = (0, 0, pixmap.width, pixmap.height)
+                answers[request["custom_id"]] = self._answer(box)
+            return answers
+
+        with patch.object(api, "_submit_and_poll", submit):
+            located = api.locate_items_batch(specs)
+
+        for [item] in located:
+            assert item.bbox == pytest.approx((0, 0, 600, 800), abs=1)
+            assert item.caption == "Fig. 1. A plot"
+            assert item.caption_bbox is None
+
+    def test_only_a_failed_page_is_sent_again(self, specs):
+        api = _make_api()
+        sent = []
+
+        def submit(requests):
+            requests = list(requests)
+            sent.append([r["custom_id"] for r in requests])
+            # Answer the second page only when it is sent again.
+            return {
+                r["custom_id"]: self._answer() if i == 0 else "not JSON"
+                for i, r in enumerate(requests)
+            }
+
+        with patch.object(api, "_submit_and_poll", submit):
+            located = api.locate_items_batch(specs)
+
+        assert [len(ids) for ids in sent] == [2, 1]
+        assert all(located)
+
+    def test_page_that_always_fails_is_none(self, specs):
+        api = _make_api()
+        with patch.object(api, "_submit_and_poll", lambda requests: {} if list(requests) else {}):
+            assert api.locate_items_batch(specs) == [None, None]
+
+    def _ask(self, specs, first, second):
+        """Return the located items, and the requests of the second turn."""
+        api = _make_api()
+        turns = []
+
+        def submit(requests):
+            turns.append(list(requests))
+            answer = first if len(turns) == 1 else second
+            return {r["custom_id"]: answer for r in turns[-1]} if answer else {}
+
+        with patch.object(api, "_submit_and_poll", submit):
+            return api.locate_items_batch(specs), turns[1:]
+
+    def test_clear_page_gets_one_turn(self, specs):
+        _located, later_turns = self._ask(specs, self._answer(), None)
+
+        assert later_turns == []
+
+    def test_neighbouring_pages_are_sent_when_asked_for(self, specs):
+        located, [requests] = self._ask(
+            specs, self._answer(neighbours=True), self._answer(caption="Fig. 1. Better"),
+        )
+
+        assert [[i.caption for i in items] for items in located] == [["Fig. 1. Better"]] * 2
+        for request, name in zip(requests, ("next", "previous")):
+            question, answer, extra = request["params"]["messages"]
+            assert (question["role"], answer["role"], extra["role"]) == ("user", "assistant", "user")
+            assert answer["content"] == self._answer(neighbours=True)
+            # Expect one neighbour because the document has two pages.
+            assert [c["type"] for c in extra["content"]] == ["text", "image", "text"]
+            assert name in extra["content"][0]["text"]
+
+    def test_enlarged_area_has_a_higher_resolution(self, specs):
+        box = (100, 200, 500, 400)
+        _located, [requests] = self._ask(specs[:1], self._answer(zooms=[box]), self._answer())
+
+        image = requests[0]["params"]["messages"][2]["content"][1]
+        pixmap = pymupdf.Pixmap(base64.b64decode(image["source"]["data"]))
+        assert pixmap.width > box[2] - box[0]
+        assert pixmap.width / pixmap.height == pytest.approx(2, rel=0.05)
+
+    def test_first_answer_is_kept_if_the_second_turn_fails(self, specs):
+        located, _ = self._ask(specs, self._answer(neighbours=True), None)
+
+        assert [[i.caption for i in items] for items in located] == [["Fig. 1. A plot"]] * 2

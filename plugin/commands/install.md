@@ -23,7 +23,7 @@ Ask the user to open Zotero's Settings > Advanced and tick **Allow other applica
 
 Ask the user for the keys they have:
 - **Gemini** (embeddings, required by default) — https://aistudio.google.com/app/apikey
-- **Anthropic** (vision table extraction) — https://console.anthropic.com/ . Without it, text and figures still index but **no tables are extracted**.
+- **Anthropic** (figures and tables) — https://console.anthropic.com/ . Without it, text still indexes but **no figures or tables are extracted**.
 
 Do not echo the full keys back in your messages.
 
@@ -67,7 +67,7 @@ Without `TESSDATA_PREFIX`, scanned pages report `"OCR disabled because Tesseract
 
 ## 5. Index the library (first real run — spends money)
 
-Nothing is searchable until this runs. It makes real Gemini and Anthropic calls, so **confirm with the user first** — vision is less than $0.01 per table through the Haiku batch API.
+Nothing is searchable until this runs. It makes real Gemini and Anthropic calls, so **confirm with the user first** — vision is about $0.36 per 1,000 pages, plus less than $0.01 per table, through the Haiku batch API.
 
 Start small:
 

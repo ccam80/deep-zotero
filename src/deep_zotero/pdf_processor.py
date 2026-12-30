@@ -7,8 +7,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections import Counter, defaultdict
-from dataclasses import dataclass, field, replace
+from collections import Counter
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -22,25 +21,24 @@ from .models import (
     DocumentExtraction,
     ExtractedFigure,
     ExtractedTable,
+    ExtractionCompleteness,
+    PendingVisionWork,
     SectionSpan,
+    TextBox,
     CONFIDENCE_SCHEME_MATCH,
     CONFIDENCE_GAP_FILL,
 )
 from .section_classifier import categorize_heading
-from .feature_extraction.vision_extract import compute_all_crops, compute_recrop_bbox
-from .feature_extraction.postprocessors.cell_cleaning import clean_cells
-from .feature_extraction.captions import _parse_caption_number, find_all_captions
 from .feature_extraction.sideways import (
     SidewaysRegion,
     extract_sideways_page,
     find_sideways_region,
 )
-from .orphan_recovery import run_recovery
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Container
 
-    from .feature_extraction.vision_api import VisionAPI, TableVisionSpec
+    from .feature_extraction.vision_api import VisionAPI
 
 logger = logging.getLogger(__name__)
 
@@ -54,224 +52,11 @@ _MAX_STAMP_TEXT_SHARE = 0.15
 _MIN_OCR_IMAGE_SHARE = 0.5
 _OCR_DPI = 150
 
-# We drop page text when at least this share of its words and numbers is in a vision table.
-_MIN_TABLE_BOX_OVERLAP = 0.5
-_MIN_TEXT_BOX_OVERLAP = 0.8
-# We need this many words and numbers to recognise table text outside a table or picture box.
-_MIN_TEXT_BOX_TOKENS = 4
-
 # Pattern for filtering page identifiers from section-header boxes (e.g. "R1356")
 _PAGE_ID_RE = re.compile(r"^R?\d+$")
 
-from .feature_extraction.captions import (
-    _TABLE_CAPTION_RE,
-    _TABLE_CAPTION_RE_RELAXED,
-    _TABLE_LABEL_ONLY_RE,
-    _FIG_CAPTION_RE as _FIG_CAPTION_RE_COMP,
-)
-_CAP_PATTERNS = (_TABLE_CAPTION_RE, _TABLE_CAPTION_RE_RELAXED, _TABLE_LABEL_ONLY_RE)
-
-
 # Prefix for synthetic captions assigned to orphan tables/figures
 SYNTHETIC_CAPTION_PREFIX = "Uncaptioned "
-
-
-# ---------------------------------------------------------------------------
-# Deferred vision work dataclasses
-# ---------------------------------------------------------------------------
-
-@dataclass
-class _CropInfo:
-    """Per-table crop metadata for deferred vision resolution."""
-    page_num: int
-    caption_text: str
-    crop_bbox: tuple[float, float, float, float]
-    rotation: int = 0            # clockwise degrees by which to turn the crop
-    raw_text: str | None = None  # OCR text of a sideways crop
-    text_boxes: list["_TextBox"] = field(default_factory=list)
-
-
-@dataclass
-class _TextBox:
-    """Place in a page's markdown of the text from one layout box."""
-    start: int
-    end: int
-    box_class: str
-
-
-@dataclass
-class PendingVisionWork:
-    """Collected vision specs awaiting batch API submission.
-
-    Stored on DocumentExtraction.pending_vision by extract_document()
-    when a VisionAPI is provided.  Consumed by resolve_pending_vision().
-    """
-    specs: list          # list[TableVisionSpec]
-    crop_infos: list     # list[_CropInfo]
-    pdf_path: Path
-
-# --- Layout-artifact table detection ---
-# Spaced-out header words from Elsevier article-info boxes.
-# Each word requires at least one internal whitespace gap (the spaced-letter
-# formatting that Elsevier uses) so plain "article" / "abstract" in a normal
-# header column does NOT match.
-_ARTICLE_INFO_RE = re.compile(
-    r"a\s+r\s*t\s*i\s*c\s*l\s*e|i\s+n\s*f\s*o|a\s+b\s*s\s*t\s*r\s*a\s*c\s*t",
-    re.IGNORECASE,
-)
-# TOC-like cell: "N  Section Title  PageNum"  (e.g. "2 Review of methods 907")
-_TOC_LINE_RE = re.compile(r"^\d+\s+[A-Z].*\d{2,}$")
-# TOC entries packed into a single cell (after newline collapse):
-# "page 1 Introduction 904 . 2 Review of methods 907 . 3 ..."
-# Look for 3+ occurrences of "digit(s) Title-word ... digit(s)" separated by anything.
-_TOC_PACKED_RE = re.compile(r"\d+\s+[A-Z][a-z]+.*?\d{2,}")
-# Multi-column TOC row: number in col 0, title in col 1, page in col 2
-_TOC_MULTICOLUMN_RE = re.compile(r"^\.?\d+\.?$")
-# Figure reference inside a table cell
-_FIG_REF_IN_CELL_RE = re.compile(
-    r"(?:Figure|Fig\.?)\s+\d+\b.*(?:diagram|block|schematic|overview|flowchart)",
-    re.IGNORECASE,
-)
-
-
-def _tag_figure_data_tables(
-    tables: "list[ExtractedTable]",
-    figures: "list[ExtractedFigure]",
-    *,
-    overlap_threshold: float = 0.5,
-) -> None:
-    """Tag orphan tables that overlap significantly with a figure.
-
-    Tables without a real caption whose bounding box overlaps a figure
-    by more than ``overlap_threshold`` (fraction of table area) are
-    tagged as ``"figure_data_table"`` artifacts.
-
-    Args:
-        tables: Tables to check (modified in place).
-        figures: Figures to compare against.
-        overlap_threshold: Minimum overlap ratio (table area fraction)
-            to trigger tagging.
-    """
-    for t in tables:
-        if t.artifact_type:
-            continue
-        if t.caption and not t.caption.startswith(SYNTHETIC_CAPTION_PREFIX):
-            continue
-        t_rect = pymupdf.Rect(t.bbox)
-        t_area = t_rect.get_area()
-        if t_area <= 0:
-            continue
-        for f in figures:
-            if f.page_num != t.page_num:
-                continue
-            f_rect = pymupdf.Rect(f.bbox)
-            overlap = t_rect & f_rect
-            if not overlap.is_empty:
-                overlap_ratio = overlap.get_area() / t_area
-                if overlap_ratio > overlap_threshold:
-                    t.artifact_type = "figure_data_table"
-                    logger.info(
-                        "Tagged table on page %d as figure_data_table "
-                        "(%.0f%% overlap with figure)",
-                        t.page_num, overlap_ratio * 100,
-                    )
-                    break
-
-
-def _classify_artifact(table: "ExtractedTable") -> str | None:
-    """Classify a table as a layout artifact or real data.
-
-    Returns an artifact-type tag string, or None for real data tables.
-
-    Tags:
-    - ``"article_info_box"``  — Elsevier article-info / abstract header box
-    - ``"table_of_contents"`` — sequential section-number + page-number rows
-    - ``"diagram_as_table"``  — block diagram / figure text mis-parsed as table
-    """
-    header_text = " ".join(table.headers).strip()
-    cell_parts = " ".join(c for row in table.rows for c in row) if table.rows else ""
-    all_text = (header_text + " " + cell_parts).strip()
-
-    # A "real" caption is one matching "Table N" patterns — spurious captions
-    # (author affiliations, dates) don't protect a table from artifact detection.
-    has_real_caption = bool(
-        table.caption and any(p.match(table.caption) for p in _CAP_PATTERNS)
-    )
-
-    # Pattern 1: Elsevier article-info box (tables without real "Table N" captions)
-    if not has_real_caption:
-        if _ARTICLE_INFO_RE.search(header_text):
-            return "article_info_box"
-
-    # Pattern 2a: Table of contents — one entry per cell
-    all_cells = list(table.headers) + [c for row in table.rows for c in row]
-    toc_hits = sum(1 for c in all_cells if c.strip() and _TOC_LINE_RE.match(c.strip()))
-    total_rows = len(table.rows) + (1 if table.headers else 0)
-    if toc_hits >= 3 and toc_hits >= total_rows * 0.4:
-        return "table_of_contents"
-
-    # Pattern 2b: TOC packed into a single cell (entries joined on one line)
-    if not has_real_caption:
-        for c in all_cells:
-            if c and len(_TOC_PACKED_RE.findall(c)) >= 3:
-                return "table_of_contents"
-
-    # Pattern 2c: Multi-column TOC (number | title | page across columns)
-    if not has_real_caption and total_rows >= 2:
-        mc_hits = 0
-        all_rows = []
-        if table.headers and len(table.headers) >= 3:
-            all_rows.append(table.headers)
-        all_rows.extend(table.rows)
-        for row in all_rows:
-            if len(row) >= 3:
-                col0 = row[0].strip()
-                col2 = row[-1].strip()
-                if _TOC_MULTICOLUMN_RE.match(col0) and _TOC_MULTICOLUMN_RE.match(col2):
-                    mc_hits += 1
-        if mc_hits >= 2 and mc_hits >= total_rows * 0.4:
-            return "table_of_contents"
-
-    # Pattern 3: Block diagram / figure parsed as table — if the cell text
-    # contains a figure caption ("Figure N. block diagram ..."), the table
-    # is a misidentified figure regardless of fill rate.
-    if not has_real_caption:
-        if _FIG_REF_IN_CELL_RE.search(all_text):
-            return "diagram_as_table"
-
-    return None
-
-
-def _extract_figures_for_page(
-    page: "pymupdf.Page",
-    page_num: int,
-    page_chunk: dict,
-    write_images: bool,
-    images_dir: "Path | None",
-    doc: "pymupdf.Document",
-    all_captions: list,
-) -> "list[ExtractedFigure]":
-    """Detect and optionally render figures on a page."""
-    from .feature_extraction.methods.figure_detection import detect_figures, render_figure
-
-    figure_captions = [c for c in all_captions if c.caption_type == "figure"]
-    figure_results = detect_figures(page, page_chunk, figure_captions) if page_chunk else []
-
-    figures = []
-    for fi, (fbbox, fcaption) in enumerate(figure_results):
-        image_path = None
-        if write_images and doc is not None and images_dir is not None:
-            img = render_figure(doc, page_num, fbbox, Path(images_dir), fi)
-            image_path = str(img) if img else None
-        figures.append(ExtractedFigure(
-            page_num=page_num,
-            figure_index=fi,
-            bbox=tuple(fbbox),
-            caption=fcaption,
-            image_path=Path(image_path) if image_path else None,
-        ))
-    return figures
-
 
 
 def _is_hidden(span: dict) -> bool:
@@ -528,7 +313,30 @@ def extract_document(
     ocr_language: str = "eng",
     vision_api: "VisionAPI | None" = None,
 ) -> DocumentExtraction:
-    """Extract a PDF document using pymupdf4llm with layout detection."""
+    """Extract the text and sections of a PDF.
+
+    To extract figures and tables too, pass a vision API, then pass the result to
+    ``visuals.resolve_pending_vision``.
+
+    Parameters
+    ----------
+    pdf_path : Path or str
+        PDF to extract.
+    write_images : bool
+        True to save an image of each figure.
+    images_dir : Path or str, optional
+        Folder for the figure images.
+    ocr_language : str
+        Tesseract language code.
+    vision_api : VisionAPI, optional
+        API that you will use to extract the figures and tables.
+
+    Returns
+    -------
+    DocumentExtraction
+        Extraction without figures or tables. If you passed a vision API, it has
+        ``pending_vision`` set and no quality grade.
+    """
     pdf_path = Path(pdf_path)
 
     kwargs: dict = dict(
@@ -601,199 +409,49 @@ def extract_document(
         if abstract_span:
             sections = _insert_abstract(sections, abstract_span)
 
-    figures: list[ExtractedFigure] = []
-    fig_idx = 0
-
-    # Per-page data collected for batch vision extraction
-    crop_infos: list[_CropInfo] = []
-
-    for chunk in page_chunks:
-        pnum = chunk.get("metadata", {}).get("page_number", 1)
-        page = doc[pnum - 1]
-
-        page_label = None
-        if sections and pages:
-            from .section_classifier import assign_section
-            for p in pages:
-                if p.page_num == pnum:
-                    page_label = assign_section(p.char_start, sections)
-                    break
-            if page_label in ("references", "appendix"):
-                continue
-
-        all_captions_on_page = find_all_captions(page)
-        region = sideways.get(pnum - 1)
-        if region is not None:
-            # Ignore captions read from stray characters in the hidden text of a sideways region.
-            all_captions_on_page = [
-                c for c in all_captions_on_page
-                if not _has_center_in(c.bbox, region.bbox)
-            ]
-
-        page_figs = _extract_figures_for_page(
-            page, pnum, chunk, write_images, images_dir, doc,
-            all_captions=all_captions_on_page,
-        )
-        for f in page_figs:
-            f.figure_index = fig_idx
-            figures.append(f)
-            fig_idx += 1
-
-        if vision_api is not None:
-            for cap, crop_bbox in compute_all_crops(page, all_captions_on_page, caption_type="table"):
-                crop_infos.append(_CropInfo(
-                    page_num=pnum,
-                    caption_text=cap.text,
-                    crop_bbox=crop_bbox,
-                    text_boxes=_text_boxes_in_crop(chunk, crop_bbox),
-                ))
-            if region is not None:
-                crop_infos.append(_CropInfo(
-                    page_num=pnum,
-                    caption_text="",
-                    crop_bbox=region.bbox,
-                    rotation=region.rotation,
-                    raw_text=chunk["text"],
-                    text_boxes=_text_boxes_in_crop(chunk, region.bbox),
-                ))
-
-    # --- Vision spec collection (deferred — actual API call in resolve_pending_vision) ---
-    tables: list[ExtractedTable] = []
-    pending: PendingVisionWork | None = None
-
-    if crop_infos:
-        specs = [
-            _vision_spec(
-                doc, pdf_path, info, f"p{info.page_num}_t{seq_idx}", info.crop_bbox,
-            )
-            for seq_idx, info in enumerate(crop_infos)
-        ]
-        pending = PendingVisionWork(specs=specs, crop_infos=crop_infos, pdf_path=pdf_path)
-
-    # --- Figure post-processing (independent of tables) ---
-    for f in figures:
-        f.caption = _normalize_ligatures(f.caption)
-
-    # Orphan recovery: match floating captions to captionless figures
-    run_recovery(doc, figures, tables, page_chunks)
-
-    figures = [f for f in figures if f.caption is not None]
-
-    # Compute stats (needs open doc, but not tables)
     stats = _compute_stats(pages, page_chunks, doc)
 
-    if pending is not None:
-        # Vision requested: defer table construction, post-processing,
-        # completeness, and synthetic captions to resolve_pending_vision().
-        doc.close()
-        return DocumentExtraction(
+    pending = completeness = None
+    if vision_api is not None:
+        pending = PendingVisionWork(
+            pdf_path=pdf_path,
+            images_dir=Path(images_dir) if write_images and images_dir is not None else None,
             pages=pages,
-            full_markdown=full_markdown,
-            sections=sections,
-            tables=[],
-            figures=figures,
-            stats=stats,
-            quality_grade="",
-            completeness=None,
-            vision_details=None,
-            pending_vision=pending,
+            text_boxes={
+                page.page_num: _find_text_boxes(chunk)
+                for page, chunk in zip(pages, page_chunks, strict=True)
+            },
+            sideways={i + 1: region for i, region in sideways.items()},
         )
-
-    # No vision: compute completeness with empty tables and finalize.
-    completeness = _compute_completeness(doc, pages, sections, tables, figures, stats)
+    else:
+        completeness = _compute_completeness(sections, [], [], stats)
     doc.close()
-
-    for f in figures:
-        if not f.caption:
-            f.caption = f"{SYNTHETIC_CAPTION_PREFIX}figure on page {f.page_num}"
 
     return DocumentExtraction(
         pages=pages,
         full_markdown=full_markdown,
         sections=sections,
-        tables=tables,
-        figures=figures,
+        tables=[],
+        figures=[],
         stats=stats,
-        quality_grade=completeness.grade,
+        quality_grade=completeness.grade if completeness else "",
         completeness=completeness,
-        vision_details=None,
+        pending_vision=pending,
     )
 
 
-# ---------------------------------------------------------------------------
-# Batch vision resolution
-# ---------------------------------------------------------------------------
-
-
-def _vision_spec(
-    doc: "pymupdf.Document",
-    pdf_path: Path,
-    crop_info: _CropInfo,
-    table_id: str,
-    bbox: tuple[float, float, float, float],
-) -> "TableVisionSpec":
-    """Return the vision request for one crop of a table.
-
-    Parameters
-    ----------
-    doc : pymupdf.Document
-        Open document that contains the table.
-    pdf_path : Path
-        Path of the document.
-    crop_info : _CropInfo
-        Table to extract.
-    table_id : str
-        Identifier for the request.
-    bbox : tuple of float
-        Crop to send, in page coordinates.
-
-    Returns
-    -------
-    TableVisionSpec
-        Request for the vision API.
-    """
-    from .feature_extraction.vision_api import TableVisionSpec
-
-    raw_text = crop_info.raw_text
-    if raw_text is None:
-        raw_text = doc[crop_info.page_num - 1].get_text("text", clip=pymupdf.Rect(bbox))
-    return TableVisionSpec(
-        table_id=table_id,
-        pdf_path=pdf_path,
-        page_num=crop_info.page_num,
-        bbox=bbox,
-        raw_text=raw_text,
-        caption=crop_info.caption_text,
-        garbled=False,
-        rotation=crop_info.rotation,
-        from_ocr=crop_info.raw_text is not None,
-    )
-
-
-def _has_center_in(
-    box: tuple[float, float, float, float], region: tuple[float, float, float, float]
-) -> bool:
-    """Return True if the center of a box is inside a region."""
-    x0, y0, x1, y1 = box
-    return pymupdf.Point((x0 + x1) / 2, (y0 + y1) / 2) in pymupdf.Rect(region)
-
-
-def _text_boxes_in_crop(
-    chunk: dict, crop_bbox: tuple[float, float, float, float]
-) -> list[_TextBox]:
-    """Return the layout boxes centered in a crop, in the order of the page's text.
+def _find_text_boxes(chunk: dict) -> list[TextBox]:
+    """Return the layout boxes of a page that have text, in the order of the text.
 
     Parameters
     ----------
     chunk : dict
         pymupdf4llm chunk of the page.
-    crop_bbox : tuple of float
-        Crop in page coordinates.
 
     Returns
     -------
-    list of _TextBox
-        Boxes that have text, with offsets into the ligature-normalized page text.
+    list of TextBox
+        Boxes with offsets into the ligature-normalized page text.
     """
     text = chunk.get("text", "")
     boxes = []
@@ -801,533 +459,9 @@ def _text_boxes_in_crop(
         pos = box.get("pos")
         if not pos or not text[pos[0]:pos[1]].strip():
             continue
-        if _has_center_in(box["bbox"], crop_bbox):
-            start, end = (len(_normalize_ligatures(text[:p]) or "") for p in pos)
-            boxes.append(_TextBox(start, end, box.get("class", "")))
+        start, end = (len(_normalize_ligatures(text[:p]) or "") for p in pos)
+        boxes.append(TextBox(start, end, box.get("class", ""), tuple(box["bbox"])))
     return sorted(boxes, key=lambda b: b.start)
-
-
-def _text_tokens(text: str) -> Counter:
-    """Count the numbers and the words of two or more letters in markdown text."""
-    text = re.sub(r"<!--.*?-->|</?\w+>", " ", text, flags=re.DOTALL)
-    return Counter(re.findall(r"\d+|[^\W\d_]{2,}", text.lower()))
-
-
-def _overlap(tokens: Counter, reference: Counter) -> float:
-    """Return the share of `tokens` that is also in `reference`, or 0 if there are none."""
-    return (tokens & reference).total() / tokens.total() if tokens else 0.0
-
-
-def _find_table_text(
-    markdown: str, boxes: list[_TextBox], table: ExtractedTable
-) -> list[_TextBox]:
-    """Find the page text that repeats a table extracted by vision.
-
-    Compare words and numbers, so that you keep any text missing from the vision table.
-
-    Parameters
-    ----------
-    markdown : str
-        Text of the page.
-    boxes : list of _TextBox
-        Layout boxes in the table's crop, in the order of the page's text.
-    table : ExtractedTable
-        Table extracted from the crop.
-
-    Returns
-    -------
-    list of _TextBox
-        Boxes with the table and its caption, or an empty list if the table is in none of them.
-    """
-    cells = [*table.headers, *(cell for row in table.rows for cell in row), table.footnotes]
-    table_tokens = _text_tokens(" ".join(cells))
-    caption_tokens = _text_tokens(table.caption or "")
-
-    captions: list[_TextBox] = []
-    bodies: list[_TextBox] = []
-    for box in boxes:
-        tokens = _text_tokens(markdown[box.start:box.end])
-        body = tokens - caption_tokens
-        if box.box_class in ("table", "picture"):
-            is_body = _overlap(body, table_tokens) >= _MIN_TABLE_BOX_OVERLAP
-        else:
-            is_body = (
-                body.total() >= _MIN_TEXT_BOX_TOKENS
-                and _overlap(body, table_tokens) >= _MIN_TEXT_BOX_OVERLAP
-            )
-        if is_body:
-            bodies.append(box)
-        elif not bodies and _overlap(tokens, caption_tokens) >= _MIN_TEXT_BOX_OVERLAP:
-            captions.append(box)
-    return captions + bodies if bodies else []
-
-
-def _drop_table_text(
-    ext: DocumentExtraction, crop_infos: list[_CropInfo], tables: list[ExtractedTable]
-) -> None:
-    """Replace, in place, the page text of each vision table with the table's caption.
-
-    Parameters
-    ----------
-    ext : DocumentExtraction
-        Extraction whose pages, full text and sections to update.
-    crop_infos : list of _CropInfo
-        Crops from which the tables were extracted.
-    tables : list of ExtractedTable
-        Tables extracted by vision.
-    """
-    pages = {p.page_num: p for p in ext.pages}
-    boxes = {(info.page_num, tuple(info.crop_bbox)): info.text_boxes for info in crop_infos}
-
-    # Collect each edit as (start, end, replacement) with offsets into the full text.
-    edits: dict[tuple[int, int], str] = {}
-    for table in tables:
-        page = pages[table.page_num]
-        found = _find_table_text(
-            page.markdown, boxes.get((table.page_num, tuple(table.bbox)), []), table,
-        )
-        for i, box in enumerate(found):
-            caption = f"{table.caption}\n\n" if i == 0 and table.caption else ""
-            edits.setdefault((page.char_start + box.start, page.char_start + box.end), caption)
-    if not edits:
-        return
-
-    def shift(offset: int) -> int:
-        moved = offset
-        for (start, end), text in edits.items():
-            if end <= offset:
-                moved += len(text) - (end - start)
-            elif start < offset:
-                moved -= offset - start
-        return moved
-
-    for page in ext.pages:
-        page_end = page.char_start + len(page.markdown)
-        # We edit from the end so that we can still use the earlier offsets.
-        for (start, end), text in sorted(edits.items(), reverse=True):
-            if page.char_start <= start and end <= page_end:
-                a, b = start - page.char_start, end - page.char_start
-                page.markdown = page.markdown[:a] + text + page.markdown[b:]
-    for page in ext.pages:
-        page.char_start = shift(page.char_start)
-    ext.full_markdown = "\n".join(p.markdown for p in ext.pages)
-
-    sections = [
-        replace(s, char_start=shift(s.char_start), char_end=shift(s.char_end))
-        for s in ext.sections
-    ]
-    ext.sections = [s for s in sections if s.char_start < s.char_end]
-
-
-def resolve_pending_vision(
-    extractions: dict[str, DocumentExtraction],
-    vision_api: "VisionAPI",
-) -> None:
-    """Batch all pending vision specs across documents into a single API call.
-
-    Mutates each DocumentExtraction in-place: populates tables, vision_details,
-    completeness, and quality_grade.
-
-    Call this after extracting all documents with ``extract_document(...,
-    vision_api=api)`` so that every table across every paper is submitted in
-    one Anthropic Batch API request (plus one re-crop batch if needed, plus
-    one full-page resend batch for incomplete/unparsable/empty responses).
-
-    Args:
-        extractions: Mapping of doc_key -> DocumentExtraction with
-            ``pending_vision`` set by ``extract_document()``.
-        vision_api: VisionAPI instance.
-    """
-    # --- Collect all specs across all documents ---
-    all_specs: list[TableVisionSpec] = []
-    mapping: list[tuple[str, int]] = []  # (doc_key, local_index)
-
-    for doc_key, ext in extractions.items():
-        pending: PendingVisionWork | None = ext.pending_vision  # type: ignore[assignment]
-        if pending is None or not pending.specs:
-            continue
-        for i, spec in enumerate(pending.specs):
-            # Make table_id globally unique for the batch
-            spec.table_id = f"{doc_key}__{spec.table_id}"
-            all_specs.append(spec)
-            mapping.append((doc_key, i))
-
-    if not all_specs:
-        # No tables anywhere — still finalize each document
-        for _doc_key, ext in extractions.items():
-            if ext.pending_vision is not None:
-                _finalize_document_no_tables(ext)
-        return
-
-    import time as _time
-
-    n_docs = len({dk for dk, _ in mapping})
-    logger.info(
-        "Vision wave 1/3: submitting %d tables across %d documents "
-        "(est. 10-30min for batch processing)",
-        len(all_specs), n_docs,
-    )
-
-    # --- Single batch call for all tables ---
-    _w1_start = _time.perf_counter()
-    all_responses = vision_api.extract_tables_batch(all_specs)
-    _w1_elapsed = _time.perf_counter() - _w1_start
-    n_parse_ok = sum(1 for r in all_responses if r.parse_success)
-    logger.info(
-        "Vision wave 1/3 complete: %d/%d parsed OK in %.1fmin",
-        n_parse_ok, len(all_responses), _w1_elapsed / 60,
-    )
-
-    # Distribute responses back to per-document lists
-    per_doc_responses: dict[str, list] = defaultdict(list)
-    for (doc_key, _local_idx), resp in zip(mapping, all_responses):
-        per_doc_responses[doc_key].append(resp)
-
-    # --- Batch 2: recrop + full-page combined ---
-    # After batch 1, two disjoint sets need a second attempt:
-    #   Recrops:   model parsed OK but requests a tighter crop
-    #   Full-page: parse failure, incomplete w/o recrop coords, or parsed-but-empty
-    # These are disjoint (recrop requires parse_success=True) so they share one batch.
-    b2_specs: list[TableVisionSpec] = []
-    b2_mapping: list[tuple[str, int, str]] = []  # (doc_key, local_index, "recrop"|"fullpage")
-
-    for doc_key, ext in extractions.items():
-        pending = ext.pending_vision  # type: ignore[assignment]
-        if pending is None or not pending.specs:
-            continue
-        responses = per_doc_responses.get(doc_key, [])
-        if not responses:
-            continue
-
-        doc = pymupdf.open(str(pending.pdf_path))
-        try:
-            for local_idx, resp in enumerate(responses):
-                crop_info = pending.crop_infos[local_idx]
-                page = doc[crop_info.page_num - 1]
-
-                # Recrop: parsed OK, model says crop needs adjustment
-                if resp.recrop_needed and resp.recrop_bbox_pct is not None:
-                    new_bbox = compute_recrop_bbox(
-                        crop_info.crop_bbox, resp.recrop_bbox_pct, crop_info.rotation,
-                    )
-                    b2_specs.append(_vision_spec(
-                        doc, pending.pdf_path, crop_info,
-                        f"{doc_key}__recrop_p{crop_info.page_num}_t{local_idx}", new_bbox,
-                    ))
-                    b2_mapping.append((doc_key, local_idx, "recrop"))
-                    continue
-
-                # Full-page triggers (disjoint from recrop):
-                needs_fullpage = False
-                if resp.is_incomplete and not resp.recrop_needed:
-                    needs_fullpage = True
-                elif resp.parse_success and not resp.headers and not resp.rows:
-                    needs_fullpage = True
-                elif not resp.parse_success:
-                    needs_fullpage = True
-
-                if needs_fullpage:
-                    rect = page.rect
-                    b2_specs.append(_vision_spec(
-                        doc, pending.pdf_path, crop_info,
-                        f"{doc_key}__fullpage_p{crop_info.page_num}_t{local_idx}",
-                        (rect.x0, rect.y0, rect.x1, rect.y1),
-                    ))
-                    b2_mapping.append((doc_key, local_idx, "fullpage"))
-        finally:
-            doc.close()
-
-    per_doc_recrop: dict[str, dict[int, object]] = defaultdict(dict)
-    per_doc_fullpage: dict[str, dict[int, object]] = defaultdict(dict)
-    if b2_specs:
-        n_recrop = sum(1 for _, _, k in b2_mapping if k == "recrop")
-        n_fullpage = len(b2_specs) - n_recrop
-        logger.info(
-            "Vision wave 2/3: %d tables (%d recrop + %d full-page) "
-            "(est. 10-30min for batch processing)",
-            len(b2_specs), n_recrop, n_fullpage,
-        )
-        _w2_start = _time.perf_counter()
-        b2_responses = vision_api.extract_tables_batch(b2_specs)
-        _w2_elapsed = _time.perf_counter() - _w2_start
-        logger.info(
-            "Vision wave 2/3 complete in %.1fmin", _w2_elapsed / 60,
-        )
-        for (doc_key, local_idx, kind), resp in zip(b2_mapping, b2_responses):
-            if kind == "recrop":
-                per_doc_recrop[doc_key][local_idx] = resp
-            else:
-                per_doc_fullpage[doc_key][local_idx] = resp
-
-    # --- Batch 3: failed-recrop follow-up (rare) ---
-    # If any recrop came back broken (still incomplete, parse failure, or empty),
-    # fall back to full-page for those tables only.
-    b3_specs: list[TableVisionSpec] = []
-    b3_mapping: list[tuple[str, int]] = []
-
-    for doc_key, recrop_dict in per_doc_recrop.items():
-        pending = extractions[doc_key].pending_vision  # type: ignore[assignment]
-        if pending is None:
-            continue
-        need_followup: list[tuple[int, object]] = []
-        for local_idx, rc_resp in recrop_dict.items():
-            if rc_resp.parse_success and not rc_resp.is_incomplete and (rc_resp.headers or rc_resp.rows):
-                continue
-            need_followup.append((local_idx, rc_resp))
-
-        if not need_followup:
-            continue
-
-        doc = pymupdf.open(str(pending.pdf_path))
-        try:
-            for local_idx, _rc_resp in need_followup:
-                crop_info = pending.crop_infos[local_idx]
-                page = doc[crop_info.page_num - 1]
-                rect = page.rect
-                b3_specs.append(_vision_spec(
-                    doc, pending.pdf_path, crop_info,
-                    f"{doc_key}__fullpage_p{crop_info.page_num}_t{local_idx}",
-                    (rect.x0, rect.y0, rect.x1, rect.y1),
-                ))
-                b3_mapping.append((doc_key, local_idx))
-        finally:
-            doc.close()
-
-    if b3_specs:
-        logger.info(
-            "Vision wave 3/3 (failed-recrop follow-up): %d tables "
-            "(est. 10-30min for batch processing)",
-            len(b3_specs),
-        )
-        _w3_start = _time.perf_counter()
-        b3_responses = vision_api.extract_tables_batch(b3_specs)
-        n_recovered = 0
-        for (doc_key, local_idx), resp in zip(b3_mapping, b3_responses):
-            per_doc_fullpage[doc_key][local_idx] = resp
-            if resp.parse_success and (resp.headers or resp.rows):
-                n_recovered += 1
-        _w3_elapsed = _time.perf_counter() - _w3_start
-        logger.info(
-            "Vision wave 3/3 complete in %.1fmin: recovered %d/%d failed recrops",
-            _w3_elapsed / 60, n_recovered, len(b3_specs),
-        )
-
-    # --- Build tables and finalize each document ---
-    for doc_key, ext in extractions.items():
-        pending = ext.pending_vision  # type: ignore[assignment]
-        if pending is None:
-            continue
-        if not pending.specs:
-            _finalize_document_no_tables(ext)
-            continue
-
-        responses = per_doc_responses.get(doc_key, [])
-        recrop_for_doc = per_doc_recrop.get(doc_key, {})
-        fullpage_for_doc = per_doc_fullpage.get(doc_key, {})
-        tables, vision_details = _build_tables_from_responses(
-            responses, pending.crop_infos, recrop_for_doc,
-            fullpage_responses=fullpage_for_doc,
-        )
-
-        # --- Post-process tables (needs doc re-opened) ---
-        doc = pymupdf.open(str(pending.pdf_path))
-        try:
-            if tables:
-                # Skip sideways tables because the text above them is the running head.
-                sideways = {
-                    (c.page_num, tuple(c.crop_bbox)) for c in pending.crop_infos if c.rotation
-                }
-                _assign_heading_captions(
-                    doc, [t for t in tables if (t.page_num, t.bbox) not in sideways],
-                )
-                _assign_continuation_captions(tables)
-                for t in tables:
-                    t.caption = _normalize_ligatures(t.caption)
-                for t in tables:
-                    t.artifact_type = _classify_artifact(t)
-                    if t.artifact_type:
-                        logger.info(
-                            "Tagged table on page %d as artifact: %s",
-                            t.page_num, t.artifact_type,
-                        )
-
-                # Figure-table overlap detection
-                _tag_figure_data_tables(tables, ext.figures)
-
-                tables = [t for t in tables if not t.artifact_type]
-
-            # Orphan recovery for figures (cross-page caption matching)
-            # page_chunks not available here; pass empty list — recovery
-            # still works via caption scanning on the open doc.
-            run_recovery(doc, ext.figures, tables, [])
-
-            _drop_table_text(ext, pending.crop_infos, tables)
-
-            completeness = _compute_completeness(
-                doc, ext.pages, ext.sections, tables, ext.figures, ext.stats,
-            )
-        finally:
-            doc.close()
-
-        # Synthetic captions
-        for t in tables:
-            if not t.caption:
-                t.caption = f"{SYNTHETIC_CAPTION_PREFIX}table on page {t.page_num}"
-        for f in ext.figures:
-            if not f.caption:
-                f.caption = f"{SYNTHETIC_CAPTION_PREFIX}figure on page {f.page_num}"
-
-        # Update extraction in-place
-        ext.tables = tables
-        ext.vision_details = vision_details if vision_details else None
-        ext.completeness = completeness
-        ext.quality_grade = completeness.grade
-        ext.pending_vision = None
-
-
-def _finalize_document_no_tables(ext: DocumentExtraction) -> None:
-    """Finalize a document that had vision requested but no table specs."""
-    pending: PendingVisionWork = ext.pending_vision  # type: ignore[assignment]
-    doc = pymupdf.open(str(pending.pdf_path))
-    try:
-        completeness = _compute_completeness(
-            doc, ext.pages, ext.sections, ext.tables, ext.figures, ext.stats,
-        )
-    finally:
-        doc.close()
-
-    for f in ext.figures:
-        if not f.caption:
-            f.caption = f"{SYNTHETIC_CAPTION_PREFIX}figure on page {f.page_num}"
-
-    ext.completeness = completeness
-    ext.quality_grade = completeness.grade
-    ext.pending_vision = None
-
-
-def _drop_repeated_tables(
-    tables: list[ExtractedTable], from_fullpage: list[bool],
-) -> list[ExtractedTable]:
-    """Remove each full-page table that repeats another table on its page.
-
-    Compare the page, caption, headers and rows to recognise a repeat.
-
-    Parameters
-    ----------
-    tables : list of ExtractedTable
-        Tables extracted from one document.
-    from_fullpage : list of bool
-        True for each table extracted from a full-page retry.
-
-    Returns
-    -------
-    list of ExtractedTable
-        Remaining tables, in their original order.
-    """
-    def key(t: ExtractedTable) -> tuple:
-        return t.page_num, t.caption, tuple(t.headers), tuple(map(tuple, t.rows))
-
-    # We collect the cropped tables first because we may reach a repeat before its original.
-    seen = {key(t) for t, fullpage in zip(tables, from_fullpage, strict=True) if not fullpage}
-    kept = []
-    for t, fullpage in zip(tables, from_fullpage, strict=True):
-        if fullpage:
-            if key(t) in seen:
-                continue
-            seen.add(key(t))
-        kept.append(t)
-    return kept
-
-
-def _build_tables_from_responses(
-    responses: list,
-    crop_infos: list[_CropInfo],
-    recrop_responses: dict[int, object],
-    fullpage_responses: dict[int, object] | None = None,
-) -> tuple[list[ExtractedTable], list[dict]]:
-    """Convert vision API responses into ExtractedTable objects and detail dicts.
-
-    Args:
-        recrop_responses: Re-crop batch results keyed by local index.
-        fullpage_responses: Full-page retry results keyed by local index.
-            Populated when the effective response was degenerate (empty,
-            incomplete without recrop coords, or parse failure).
-    """
-    tables: list[ExtractedTable] = []
-    vision_details: list[dict] = []
-    from_fullpage: list[bool] = []
-    _fullpage = fullpage_responses or {}
-
-    for i, (orig_resp, crop_info) in enumerate(zip(responses, crop_infos)):
-        resp = orig_resp  # may be overridden by recrop or fullpage
-        recropped = False
-        recrop_bbox_pct_used: list[float] | None = None
-        fullpage_attempted = i in _fullpage
-
-        if i in recrop_responses:
-            recrop_resp = recrop_responses[i]
-            # Only override if the recrop actually parsed — a failed recrop
-            # should fall back to the (valid but incomplete) initial response.
-            if not recrop_resp.is_incomplete and recrop_resp.parse_success:
-                recrop_bbox_pct_used = orig_resp.recrop_bbox_pct
-                resp = recrop_resp
-                recropped = True
-
-        # Full-page override: applied after recrop, only if the result has content
-        fullpage_parse_success: bool | None = None
-        if fullpage_attempted:
-            fp_resp = _fullpage[i]
-            fullpage_parse_success = fp_resp.parse_success
-            if fp_resp.parse_success and (fp_resp.headers or fp_resp.rows):
-                resp = fp_resp
-
-        detail = {
-            "text_layer_caption": crop_info.caption_text,
-            "vision_caption": resp.caption,
-            "page_num": crop_info.page_num,
-            "crop_bbox": list(crop_info.crop_bbox),
-            "recropped": recropped,
-            "recrop_bbox_pct": recrop_bbox_pct_used,
-            "parse_success": resp.parse_success,
-            "is_incomplete": resp.is_incomplete,
-            "incomplete_reason": resp.incomplete_reason,
-            "recrop_needed": orig_resp.recrop_needed,
-            "raw_response": resp.raw_response,
-            "headers": resp.headers,
-            "rows": resp.rows,
-            "footnotes": resp.footnotes,
-            "table_label": resp.table_label,
-            "fullpage_attempted": fullpage_attempted,
-            "fullpage_parse_success": fullpage_parse_success,
-        }
-        vision_details.append(detail)
-
-        if not resp.parse_success:
-            continue
-
-        cleaned_headers, cleaned_rows = clean_cells(resp.headers, resp.rows)
-        caption_text = resp.caption if resp.caption else crop_info.caption_text
-
-        from_fullpage.append(resp is _fullpage.get(i))
-        tables.append(ExtractedTable(
-            page_num=crop_info.page_num,
-            table_index=0,
-            bbox=tuple(crop_info.crop_bbox),
-            headers=cleaned_headers,
-            rows=cleaned_rows,
-            caption=caption_text,
-            caption_position="above",
-            footnotes=resp.footnotes,
-            extraction_strategy="vision",
-        ))
-
-    tables = _drop_repeated_tables(tables, from_fullpage)
-    table_idx_per_page: dict[int, int] = defaultdict(int)
-    for t in tables:
-        t.table_index = table_idx_per_page[t.page_num]
-        table_idx_per_page[t.page_num] += 1
-
-    return tables, vision_details
 
 
 # ---------------------------------------------------------------------------
@@ -1758,153 +892,6 @@ def _insert_abstract(
 
 
 
-def _assign_heading_captions(
-    doc: pymupdf.Document,
-    tables: list[ExtractedTable],
-) -> None:
-    """Assign captions to orphan tables from bold/italic headings above them.
-
-    Some tables (e.g. "Abbreviations", glossary-style) have a heading above
-    that is not formatted as "Table N" but is visually a title.  Scans
-    ``page.get_text("dict")`` blocks in the zone above each orphan table
-    for short bold or italic text and uses it as the caption.
-
-    The scan zone is adaptive: computed from the page's actual median line
-    spacing (median * 4 lines).
-    """
-    for t in tables:
-        if t.caption and not t.caption.startswith(SYNTHETIC_CAPTION_PREFIX):
-            continue  # already has a real caption
-
-        page = doc[t.page_num - 1]
-        table_top = t.bbox[1]
-
-        # Adaptive scan zone: compute from page's median line spacing
-        text_dict = page.get_text("dict", flags=pymupdf.TEXT_PRESERVE_WHITESPACE)
-        blocks = text_dict["blocks"]
-
-        line_spacings = []
-        for block in blocks:
-            if block.get("type") != 0:
-                continue
-            block_lines = block.get("lines", [])
-            for li in range(1, len(block_lines)):
-                spacing = block_lines[li]["bbox"][1] - block_lines[li - 1]["bbox"][3]
-                if 0 < spacing < 50:
-                    line_spacings.append(spacing)
-
-        if line_spacings:
-            line_spacings.sort()
-            median_spacing = line_spacings[len(line_spacings) // 2]
-            # Compute median line height too
-            line_heights = []
-            for block in blocks:
-                if block.get("type") != 0:
-                    continue
-                for line in block.get("lines", []):
-                    h = line["bbox"][3] - line["bbox"][1]
-                    if h > 0:
-                        line_heights.append(h)
-            if line_heights:
-                line_heights.sort()
-                median_height = line_heights[len(line_heights) // 2]
-            else:
-                median_height = 12
-            scan_distance = (median_spacing + median_height) * 4
-        else:
-            scan_distance = 60
-
-        scan_top = max(0, table_top - scan_distance)
-
-        best_text = None
-        best_y = -1.0
-
-        for block in blocks:
-            if block.get("type") != 0:  # text block only
-                continue
-            for line in block.get("lines", []):
-                line_y = line["bbox"][3]  # bottom of line
-                if line_y < scan_top or line_y > table_top:
-                    continue
-
-                spans = line.get("spans", [])
-                if not spans:
-                    continue
-
-                text = "".join(s["text"] for s in spans).strip()
-                if not text or len(text) > 120:
-                    continue
-                if len(text.split()) > 15:
-                    continue
-
-                # Check if bold or italic via font name patterns
-                is_styled = False
-                for s in spans:
-                    font = s.get("font", "")
-                    flags = s.get("flags", 0)
-                    if any(p in font for p in (".B", "-Bold", "-bd", "Bold")):
-                        is_styled = True
-                        break
-                    if flags & 2:  # italic flag
-                        is_styled = True
-                        break
-
-                # Skip running heads / page headers (e.g. "Author Journal 2014, 18:650"
-                # or "Sensors 2019, 19, 959")
-                if re.search(r"\d{4},?\s*\d+[,:(]\s*\d+", text):
-                    continue
-
-                if is_styled and line_y > best_y:
-                    best_text = text
-                    best_y = line_y
-
-        if best_text:
-            # Strip markdown bold markers if present
-            cleaned = best_text.strip("*").strip()
-            t.caption = cleaned
-            logger.debug(
-                "Assigned heading caption to orphan table on page %d: '%s'",
-                t.page_num, cleaned[:60],
-            )
-
-
-def _assign_continuation_captions(tables: list[ExtractedTable]) -> None:
-    """Detect continuation tables and assign inherited captions.
-
-    A table with no caption whose column headers match a captioned table
-    on a nearby page (within 2 pages) is treated as a continuation.
-    """
-    for t in tables:
-        if t.caption and not t.caption.startswith(SYNTHETIC_CAPTION_PREFIX):
-            continue
-        if not t.headers or len(t.headers) < 2:
-            continue
-
-        t_key = tuple(h.strip().lower() for h in t.headers if h.strip())
-        if not t_key:
-            continue
-
-        # Search for a captioned table with matching headers
-        for other in tables:
-            if other is t:
-                continue
-            if not other.caption or other.caption.startswith(SYNTHETIC_CAPTION_PREFIX):
-                continue
-            if abs(other.page_num - t.page_num) > 2:
-                continue
-
-            o_key = tuple(h.strip().lower() for h in other.headers if h.strip())
-            if t_key == o_key:
-                t.caption = f"{other.caption} (continued)"
-                logger.debug(
-                    "Assigned continuation caption on page %d from page %d: '%s'",
-                    t.page_num, other.page_num, t.caption[:60],
-                )
-                break
-
-
-
-
 # ---------------------------------------------------------------------------
 # Content quality detection
 # ---------------------------------------------------------------------------
@@ -2075,123 +1062,54 @@ def _compute_stats(
 
 
 def _compute_completeness(
-    doc: pymupdf.Document,
-    pages: list[PageExtraction],
     sections: list[SectionSpan],
     tables: list[ExtractedTable],
     figures: list[ExtractedFigure],
     stats: dict,
-) -> "ExtractionCompleteness":
-    from .models import ExtractionCompleteness
-    from .feature_extraction.captions import find_all_captions
+    tables_unread: int = 0,
+    failed_pages: int = 0,
+) -> ExtractionCompleteness:
+    """Count what was extracted from a document and what could not be read.
 
-    fig_nums: set[str] = set()
-    tab_nums: set[str] = set()
+    Parameters
+    ----------
+    sections : list of SectionSpan
+        Sections found in the text.
+    tables : list of ExtractedTable
+        Extracted tables.
+    figures : list of ExtractedFigure
+        Extracted figures.
+    stats : dict
+        Page counts from ``_compute_stats``.
+    tables_unread : int
+        Number of tables that were located but not transcribed.
+    failed_pages : int
+        Number of pages without a vision answer.
 
-    for page in doc:
-        for cap in find_all_captions(page, include_figures=True, include_tables=True):
-            if cap.number:
-                if cap.caption_type == "figure":
-                    fig_nums.add(cap.number)
-                elif cap.caption_type == "table":
-                    tab_nums.add(cap.number)
-
-    # At this point, artifacts and false-positive figures have already been
-    # removed by extract_document(). Work directly with the cleaned lists.
-    figures_with_captions = sum(1 for f in figures if f.caption)
-    tables_with_captions = sum(1 for t in tables if t.caption)
-
-    # --- Content quality signals ---
-    garbled_cells = 0
-    interleaved_cells = 0
-    encoding_artifact_captions = 0
-    tables_1x1 = 0
-    for t in tables:
-        report = _check_content_readability(t)
-        garbled_cells += report["garbled_cells"]
-        interleaved_cells += report["interleaved_cells"]
-        if report["encoding_artifacts"]:
-            encoding_artifact_captions += 1
-        if t.num_rows <= 1 and t.num_cols <= 1:
-            tables_1x1 += 1
-
-    # Duplicate captions: count caption texts that appear more than once.
-    # Exclude "(continued)" captions — multi-page tables legitimately
-    # produce multiple continuation captions with the same text.
-    _CONTINUED_RE = re.compile(r"\(continued\)", re.IGNORECASE)
-    all_captions: list[str] = []
-    for f in figures:
-        if f.caption and not _CONTINUED_RE.search(f.caption):
-            all_captions.append(f.caption.strip())
-    for t in tables:
-        if t.caption and not _CONTINUED_RE.search(t.caption):
-            all_captions.append(t.caption.strip())
-    seen_captions: set[str] = set()
-    duplicate_captions = 0
-    for cap in all_captions:
-        if cap in seen_captions:
-            duplicate_captions += 1
-        seen_captions.add(cap)
-
-    # Caption number gaps: find missing integers in 1..max sequences
-    def _find_gaps(nums: set[str]) -> list[str]:
-        int_nums = set()
-        for n in nums:
-            try:
-                int_nums.add(int(n))
-            except ValueError:
-                pass  # skip non-integer like "A.1", "S1"
-        if not int_nums:
-            return []
-        full_range = set(range(1, max(int_nums) + 1))
-        missing = sorted(full_range - int_nums)
-        return [str(m) for m in missing]
-
-    # Compute gaps from caption numbers found on pages
-    figure_number_gaps = _find_gaps(fig_nums)
-    table_number_gaps = _find_gaps(tab_nums)
-
-    # Unmatched captions: caption numbers found on pages but not on any
-    # extracted object's caption.  This is a set-level check (not just count).
-    matched_fig_nums: set[str] = set()
-    for f in figures:
-        if f.caption:
-            num = _parse_caption_number(f.caption)
-            if num:
-                matched_fig_nums.add(num)
-
-    matched_tab_nums: set[str] = set()
-    for t in tables:
-        if t.caption:
-            num = _parse_caption_number(t.caption)
-            if num:
-                matched_tab_nums.add(num)
-
-    unmatched_fig = sorted(fig_nums - matched_fig_nums, key=lambda x: (len(x), x))
-    unmatched_tab = sorted(tab_nums - matched_tab_nums, key=lambda x: (len(x), x))
-
+    Returns
+    -------
+    ExtractionCompleteness
+        Counts, with a grade.
+    """
+    reports = [_check_content_readability(t) for t in tables]
+    # Leave out continued tables because you expect them to repeat a caption.
+    captions = [f.caption for f in figures if f.caption]
+    captions += [t.caption for t in tables if t.caption and not t.continues_previous]
     return ExtractionCompleteness(
         text_pages=stats.get("text_pages", 0),
         empty_pages=stats.get("empty_pages", 0),
         ocr_pages=stats.get("ocr_pages", 0),
         figures_found=len(figures),
-        figure_captions_found=len(fig_nums),
-        figures_missing=max(0, len(fig_nums) - len(figures)),
         tables_found=len(tables),
-        table_captions_found=len(tab_nums),
-        tables_missing=max(0, len(tab_nums) - len(tables)),
-        figures_with_captions=len(figures),
-        tables_with_captions=tables_with_captions,
+        tables_unread=tables_unread,
+        failed_pages=failed_pages,
+        tables_with_captions=sum(1 for t in tables if t.caption),
         sections_identified=len([s for s in sections if s.label != "preamble"]),
         unknown_sections=len([s for s in sections if s.label == "unknown"]),
         has_abstract=any(s.label == "abstract" for s in sections),
-        garbled_table_cells=garbled_cells,
-        interleaved_table_cells=interleaved_cells,
-        encoding_artifact_captions=encoding_artifact_captions,
-        tables_1x1=tables_1x1,
-        duplicate_captions=duplicate_captions,
-        figure_number_gaps=figure_number_gaps,
-        table_number_gaps=table_number_gaps,
-        unmatched_figure_captions=unmatched_fig,
-        unmatched_table_captions=unmatched_tab,
+        garbled_table_cells=sum(r["garbled_cells"] for r in reports),
+        interleaved_table_cells=sum(r["interleaved_cells"] for r in reports),
+        encoding_artifact_captions=sum(bool(r["encoding_artifacts"]) for r in reports),
+        tables_1x1=sum(t.num_rows <= 1 and t.num_cols <= 1 for t in tables),
+        duplicate_captions=len(captions) - len(set(captions)),
     )
