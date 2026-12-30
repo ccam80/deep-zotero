@@ -115,31 +115,6 @@ def test_no_body_text_as_figure_caption(extracted_papers):
                 )
 
 
-def test_image_extraction_writes_files(tmp_path):
-    """When write_images=True, figures must have real PNG files on disk."""
-    from deep_zotero.pdf_processor import extract_document
-
-    pdf_path = FIXTURES / "noname1.pdf"
-    result = extract_document(
-        pdf_path,
-        write_images=True,
-        images_dir=tmp_path / "images",
-    )
-
-    figures_with_images = [f for f in result.figures if f.image_path is not None]
-    assert len(figures_with_images) >= 1, (
-        f"No figures have image_path set. Total figures: {len(result.figures)}"
-    )
-    for fig in figures_with_images:
-        assert fig.image_path.exists(), (
-            f"Figure {fig.figure_index} image_path does not exist: {fig.image_path}"
-        )
-        assert fig.image_path.stat().st_size > 500, (
-            f"Figure {fig.figure_index} image file is suspiciously small: "
-            f"{fig.image_path.stat().st_size} bytes"
-        )
-
-
 def test_noname2_vector_figures_captured(extracted_papers):
     """noname2 has figures made of narrow raster sub-images.
     The extraction must capture them even though individual sub-images

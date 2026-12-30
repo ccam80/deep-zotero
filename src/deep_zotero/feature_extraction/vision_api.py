@@ -1,8 +1,4 @@
-"""Vision API: API access layer for vision table extraction.
-
-Provides TableVisionSpec, cost logging, and generic batch infrastructure.
-Single-agent extraction logic is built on top of this layer.
-"""
+"""Access to the vision model: page and table requests, batches and cost logging."""
 
 from __future__ import annotations
 
@@ -12,13 +8,22 @@ import json
 import logging
 import re
 import time
-from dataclasses import asdict, dataclass, field
+from collections.abc import Iterable, Iterator
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
 import anthropic
 import pymupdf
 
+from .page_vision import (
+    PAGE_SCHEMA,
+    PAGE_SYSTEM,
+    PageItem,
+    PageSpec,
+    parse_page_response,
+    render_page,
+)
 from .vision_extract import (
     AgentResponse,
     build_common_ctx,
@@ -80,12 +85,18 @@ _PRICING: dict[str, dict[str, float]] = {
     "claude-haiku-4-5-20251001": _HAIKU_4_5_PRICES,
 }
 
+# We send every request in a batch, which costs half the listed price.
+_BATCH_PRICE_FACTOR = 0.5
+
 # Leave room for thinking because Anthropic counts it towards this limit.
 _MAX_TOKENS = 64000
 
+# The Batch API accepts at most this many requests in a batch.
+_MAX_BATCH_REQUESTS = 100_000
+
 
 def _compute_cost(usage: object, model: str) -> float:
-    """Compute USD cost from an API response's usage object."""
+    """Return the USD cost of a batch response from its usage object."""
     prices = _PRICING.get(model, _PRICING[DEFAULT_MODEL])
     input_t = getattr(usage, "input_tokens", 0) or 0
     output_t = getattr(usage, "output_tokens", 0) or 0
@@ -96,7 +107,7 @@ def _compute_cost(usage: object, model: str) -> float:
         + output_t * prices["output"]
         + cache_w * prices["cache_write"]
         + cache_r * prices["cache_read"]
-    ) / 1_000_000
+    ) * _BATCH_PRICE_FACTOR / 1_000_000
 
 
 # ---------------------------------------------------------------------------
@@ -125,15 +136,15 @@ def build_custom_id(table_id: str, role: str = "transcriber") -> str:
     return safe
 
 
-def _append_cost_entry(path: Path, entry: CostEntry) -> None:
-    """Append a cost entry to the JSON log file."""
+def _append_cost_entries(path: Path, new_entries: list[CostEntry]) -> None:
+    """Append cost entries to the JSON log file."""
     entries: list[dict] = []
     if path.exists():
         try:
             entries = json.loads(path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
             entries = []
-    entries.append(asdict(entry))
+    entries.extend(asdict(entry) for entry in new_entries)
     path.write_text(
         json.dumps(entries, indent=2, ensure_ascii=False),
         encoding="utf-8",
@@ -235,13 +246,14 @@ class VisionAPI:
             logger.debug("Batch %s status: %s", batch_id, status.processing_status)
 
         results: dict[str, str] = {}
+        cost_entries: list[CostEntry] = []
         for result in self._client.messages.batches.results(batch_id):
             cid = result.custom_id
             rtype = getattr(result.result, "type", "unknown")
             if rtype != "succeeded":
                 logger.error(
                     "Batch result %s: type=%s (not succeeded) — "
-                    "this table will have no data for this stage",
+                    "it will have no data for this stage",
                     cid, rtype,
                 )
                 continue
@@ -277,14 +289,17 @@ class VisionAPI:
                     cache_read_tokens=getattr(usage, "cache_read_input_tokens", 0) or 0,
                     cost_usd=cost,
                 )
-                _append_cost_entry(self._cost_log_path, entry)
+                cost_entries.append(entry)
             except (AttributeError, IndexError) as exc:
                 logger.warning("Could not parse batch result %s: %s", cid, exc)
+
+        # Write the log once because we rewrite the whole file each time.
+        _append_cost_entries(self._cost_log_path, cost_entries)
 
         if len(results) < expected_count:
             logger.error(
                 "Batch %s: received %d/%d results — %d missing. "
-                "Missing tables will have no data for this stage.",
+                "They will have no data for this stage.",
                 batch_id, len(results), expected_count,
                 expected_count - len(results),
             )
@@ -293,50 +308,139 @@ class VisionAPI:
 
     def _submit_and_poll(
         self,
-        requests: list[dict],
+        requests: Iterable[dict],
         max_batch_bytes: int = 200_000_000,  # 200MB safety margin under 256MB limit
     ) -> dict[str, str]:
-        """Submit request(s) as one or more batches, poll each, merge results.
+        """Submit requests in one or more batches and return their answers.
 
-        Splits into sub-batches if the serialized size would exceed
-        ``max_batch_bytes`` (the Batch API limit is 256MB).
+        Pass a generator to build the requests one at a time, so that you hold only
+        one batch of images in memory.
+
+        Parameters
+        ----------
+        requests : iterable of dict
+            Batch requests with unique custom IDs.
+        max_batch_bytes : int
+            Largest batch to submit. The Batch API accepts at most 256MB.
+
+        Returns
+        -------
+        dict of str to str
+            Text of each successful answer, by custom ID.
         """
-        if not requests:
-            return {}
+        submitted: list[tuple[str, int]] = []
+        batch: list[dict] = []
+        batch_bytes = 0
 
-        # Split requests into sub-batches that fit under the size limit
-        batches: list[list[dict]] = []
-        current_batch: list[dict] = []
-        current_size = 0
+        for request in requests:
+            n_bytes = len(json.dumps(request))
+            if batch and (
+                batch_bytes + n_bytes > max_batch_bytes or len(batch) >= _MAX_BATCH_REQUESTS
+            ):
+                submitted.append((self._create_batch(batch), len(batch)))
+                batch, batch_bytes = [], 0
+            batch.append(request)
+            batch_bytes += n_bytes
+        if batch:
+            submitted.append((self._create_batch(batch), len(batch)))
 
-        for req in requests:
-            # Estimate serialized size (json length in bytes is a good proxy)
-            req_size = len(json.dumps(req))
-            if current_batch and current_size + req_size > max_batch_bytes:
-                batches.append(current_batch)
-                current_batch = []
-                current_size = 0
-            current_batch.append(req)
-            current_size += req_size
+        # Submit every batch before we wait for one, because Anthropic runs them in parallel.
+        results: dict[str, str] = {}
+        for batch_id, n_requests in submitted:
+            results.update(self._poll_batch(batch_id, n_requests))
+        return results
 
-        if current_batch:
-            batches.append(current_batch)
+    # ------------------------------------------------------------------
+    # Locating figures and tables
+    # ------------------------------------------------------------------
 
-        if len(batches) > 1:
-            logger.info(
-                "Splitting %d requests into %d sub-batches to stay under 256MB limit",
-                len(requests), len(batches),
-            )
+    def _build_page_requests(
+        self, specs: list[PageSpec], points_per_pixel: dict[str, float]
+    ) -> Iterator[dict]:
+        """Yield the batch request for each page.
 
-        all_results: dict[str, str] = {}
-        for i, batch_requests in enumerate(batches, 1):
-            if len(batches) > 1:
-                logger.info("Submitting sub-batch %d/%d (%d requests)", i, len(batches), len(batch_requests))
-            batch_id = self._create_batch(batch_requests)
-            results = self._poll_batch(batch_id, len(batch_requests))
-            all_results.update(results)
+        Parameters
+        ----------
+        specs : list of PageSpec
+            Pages to send, with the pages of a document together.
+        points_per_pixel : dict of str to float
+            Dictionary to which to add the scale of each page's image, by page ID.
 
-        return all_results
+        Yields
+        ------
+        dict
+            Batch request.
+        """
+        doc = None
+        try:
+            for spec in specs:
+                if doc is None or doc.name != str(spec.pdf_path):
+                    if doc is not None:
+                        doc.close()
+                    doc = pymupdf.open(str(spec.pdf_path))
+                try:
+                    image, scale = render_page(doc[spec.page_num - 1])
+                    data = base64.b64encode(image.tobytes("png")).decode("ascii")
+                except Exception as exc:
+                    logger.warning("Could not render page %d of %s: %s", spec.page_num, doc.name, exc)
+                    continue
+                points_per_pixel[spec.page_id] = scale
+                yield {
+                    "custom_id": build_custom_id(spec.page_id, "locator"),
+                    "params": {
+                        "model": self._model,
+                        "max_tokens": _MAX_TOKENS,
+                        "system": PAGE_SYSTEM,
+                        "output_config": {"format": {"type": "json_schema", "schema": PAGE_SCHEMA}},
+                        "messages": [{"role": "user", "content": [
+                            {
+                                "type": "image",
+                                "source": {
+                                    "type": "base64", "media_type": "image/png", "data": data,
+                                },
+                                # Refuse a resized image because its coordinates would not match.
+                                "transformations": {"oversized_image": "error"},
+                            },
+                            {
+                                "type": "text",
+                                "text": f"The image is {image.width} x {image.height} pixels.",
+                            },
+                        ]}],
+                    },
+                }
+        finally:
+            if doc is not None:
+                doc.close()
+
+    def locate_items_batch(self, specs: list[PageSpec]) -> list[list[PageItem] | None]:
+        """Locate the figures and tables on pages, with one retry for a failed page.
+
+        Parameters
+        ----------
+        specs : list of PageSpec
+            Pages to search, with the pages of a document together.
+
+        Returns
+        -------
+        list of (list of PageItem or None)
+            Figures and tables on each page, in the order of ``specs``, or None for a page
+            without a usable answer.
+        """
+        located: dict[str, list[PageItem]] = {}
+        for _attempt in range(2):
+            missing = [spec for spec in specs if spec.page_id not in located]
+            if not missing:
+                break
+            scales: dict[str, float] = {}
+            answers = self._submit_and_poll(self._build_page_requests(missing, scales))
+            for spec in missing:
+                answer = answers.get(build_custom_id(spec.page_id, "locator"))
+                if answer is None:
+                    continue
+                items = parse_page_response(answer, scales[spec.page_id])
+                if items is not None:
+                    located[spec.page_id] = items
+        return [located.get(spec.page_id) for spec in specs]
 
     # ------------------------------------------------------------------
     # Table rendering

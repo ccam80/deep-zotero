@@ -1,10 +1,12 @@
-"""Manage the folders of saved figure images."""
+"""Save figure images and manage their folders."""
 from __future__ import annotations
 
 import logging
 import shutil
 import uuid
 from pathlib import Path
+
+import pymupdf
 
 logger = logging.getLogger(__name__)
 
@@ -85,3 +87,40 @@ def own_image_path(root: Path, item_key: str, image_path: str) -> str:
     if path.is_file() and path.resolve().is_relative_to((root / item_key).resolve()):
         return image_path
     return ""
+
+
+def render_figure(
+    doc: pymupdf.Document,
+    page_num: int,
+    bbox: tuple[float, float, float, float],
+    images_dir: Path,
+    fig_index: int,
+    *,
+    dpi: int = 150,
+) -> Path | None:
+    """Render a figure region to PNG.
+
+    Args:
+        doc: Open pymupdf.Document.
+        page_num: 1-indexed page number.
+        bbox: Figure bounding box (x0, y0, x1, y1).
+        images_dir: Directory to save the PNG.
+        fig_index: Figure index for filename.
+        dpi: Rendering DPI.
+
+    Returns:
+        Output path or None on failure.
+    """
+    try:
+        page = doc[page_num - 1]
+        rect = pymupdf.Rect(bbox)
+        pix = page.get_pixmap(clip=rect, dpi=dpi)
+        fname = f"fig_p{page_num:03d}_{fig_index:02d}.png"
+        images_dir.mkdir(parents=True, exist_ok=True)
+        out_path = images_dir / fname
+        pix.save(str(out_path))
+        return out_path
+    except Exception as e:
+        logger.warning("Failed to render figure %d on page %d: %s",
+                       fig_index, page_num, e)
+        return None

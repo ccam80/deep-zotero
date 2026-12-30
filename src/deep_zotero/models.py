@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from .feature_extraction.sideways import SidewaysRegion
     from .indexer import IndexResult
 
 # Section detection confidence levels
@@ -51,6 +52,25 @@ class PageExtraction:
 
 
 @dataclass
+class TextBox:
+    """Place in a page's markdown of the text from one layout box."""
+    start: int
+    end: int
+    box_class: str
+    bbox: tuple[float, float, float, float]
+
+
+@dataclass
+class PendingVisionWork:
+    """Document waiting for the vision model to locate and read its figures and tables."""
+    pdf_path: Path
+    images_dir: Path | None = None  # Folder for the figure images, or None to save none
+    pages: list[PageExtraction] = field(default_factory=list)
+    text_boxes: dict[int, list[TextBox]] = field(default_factory=dict)  # By page number
+    sideways: dict[int, SidewaysRegion] = field(default_factory=dict)  # By page number
+
+
+@dataclass
 class DocumentExtraction:
     """Complete extraction results for a PDF."""
     pages: list[PageExtraction]
@@ -62,7 +82,8 @@ class DocumentExtraction:
     quality_grade: str
     completeness: ExtractionCompleteness | None = None
     vision_details: list[dict] | None = None
-    pending_vision: object | None = field(default=None, repr=False)
+    pending_vision: PendingVisionWork | None = field(default=None, repr=False)
+    failed_pages: list[int] = field(default_factory=list)  # Pages without a vision answer
 
 
 @dataclass

@@ -7,11 +7,8 @@ import logging
 import math
 import re
 from dataclasses import dataclass
-from pathlib import Path
 
 import pymupdf
-
-from .captions import DetectedCaption
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +33,7 @@ class AgentResponse:
     raw_response: str              # Original response text (for debug DB)
     recrop_needed: bool            # Model requests a tighter crop
     recrop_bbox_pct: list[float] | None  # [x0, y0, x1, y1] 0-100 pct
+    is_table: bool = True          # False if the model saw no table in the crop
 
 
 # ---------------------------------------------------------------------------
@@ -59,6 +57,7 @@ Image shows:
 
 TRANSCRIBER output:
 {
+  "is_table": true,
   "table_label": "Table 2",
   "caption": "",
   "is_incomplete": false,
@@ -91,6 +90,7 @@ Image shows:
 
 TRANSCRIBER output:
 {
+  "is_table": true,
   "table_label": "Table 3",
   "caption": "Table 3. Results by subgroup",
   "is_incomplete": false,
@@ -127,6 +127,7 @@ Flattened headers: ["Group", "Baseline / Mean", "Baseline / SD", \
 
 TRANSCRIBER output:
 {
+  "is_table": true,
   "table_label": null,
   "caption": "",
   "is_incomplete": false,
@@ -158,6 +159,7 @@ Image shows a regression table (very common in economics/medical papers):
 
 TRANSCRIBER output:
 {
+  "is_table": true,
   "table_label": "Table 5",
   "caption": "Table 5. Regression results",
   "is_incomplete": false,
@@ -198,6 +200,7 @@ Image shows:
 
 TRANSCRIBER output:
 {
+  "is_table": true,
   "table_label": "Table 4",
   "caption": "Table 4. Health outcomes",
   "is_incomplete": false,
@@ -245,6 +248,7 @@ as two columns:
 
 TRANSCRIBER output:
 {
+  "is_table": true,
   "table_label": "Table 4",
   "caption": "Table 4. Odds ratios for association of age with polyp classification",
   "is_incomplete": false,
@@ -314,9 +318,26 @@ cross-check only: use it to verify numbers and Latin words, but trust the \
 image for structure, layout, column boundaries, and special characters \
 (Greek letters, mathematical symbols, Unicode minus signs, etc.).
 
-3. **Caption text** that triggered this crop. The caption was extracted from \
-the PDF text layer and may be garbled or incomplete. Read the actual caption \
-from the image and return the corrected version.
+3. **Caption text** that triggered this crop, if there was any. The caption was \
+extracted from the PDF text layer and may be garbled or incomplete. Read the \
+actual caption from the image and return the corrected version.
+
+---
+
+## Is There a Table?
+
+The crop was chosen automatically and may not contain a table. Decide this first.
+
+- Set `is_table` to `false` if the image has no table: for example body text, a \
+reference list, a table of contents, a list of tables or figures, an index, a \
+plot, a diagram, an equation, or a page layout that only looks like columns. \
+Then return `headers: []`, `rows: []` and `recrop.needed: false`.
+- Set `is_table` to `false` if the caption text is a sentence that mentions a \
+table and that table is not in the image.
+- Set `is_table` to `true` if any part of a real table is visible, even if it has \
+no caption or is cut off.
+- If the image shows more than one table, transcribe only the one that the \
+caption text belongs to. Without caption text, transcribe the largest one.
 
 ---
 
@@ -329,7 +350,9 @@ Read the actual caption from the image.
 - Return just the label portion in `table_label` (e.g. "Table 3", \
 "Table A.1"). If the label uses a letter suffix such as "Table A", \
 include it.
-- If no caption is visible in the image, return `table_label: null` \
+- If the table has a title or heading but no "Table N" label, return the title \
+in `caption` and `table_label: null`.
+- If no caption or title is visible in the image, return `table_label: null` \
 and `caption: ""`.
 
 The provided caption is a hint, not ground truth. Always prefer what is \
@@ -435,6 +458,7 @@ Return exactly this JSON structure and no other text:
 
 ```json
 {
+  "is_table": true,
   "table_label": "<'Table N' or null if no label visible>",
   "caption": "<full caption text as read from image, or empty string>",
   "is_incomplete": false,
@@ -451,6 +475,7 @@ Return exactly this JSON structure and no other text:
 
 Field definitions:
 
+- `is_table`: `false` if the image has no table, otherwise `true`.
 - `table_label`: the label only (e.g. `"Table 3"`), or `null` if not visible.
 - `caption`: the full caption sentence(s) as visible in the image, \
 including the label. Empty string if not visible.
@@ -565,6 +590,7 @@ def parse_agent_response(raw_text: str, agent_label: str) -> "AgentResponse":
             raw_response=raw_text,
             recrop_needed=recrop_needed,
             recrop_bbox_pct=recrop_bbox_pct,
+            is_table=parsed.get("is_table") is not False,
         )
 
     except (KeyError, ValueError, TypeError) as exc:
@@ -618,53 +644,6 @@ def build_common_ctx(
 # ---------------------------------------------------------------------------
 # Geometry helpers
 # ---------------------------------------------------------------------------
-
-
-def compute_all_crops(
-    page: pymupdf.Page,
-    captions: list[DetectedCaption],
-    *,
-    caption_type: str = "table",
-) -> list[tuple[DetectedCaption, tuple[float, float, float, float]]]:
-    """Compute crop bboxes for captions of the given type.
-
-    For each caption matching caption_type, the crop region is:
-    - Top: caption.bbox[1] (include caption in crop)
-    - Bottom: next caption's bbox[1] (any type), or page.rect.y1
-    - Left: page.rect.x0
-    - Right: page.rect.x1
-
-    Args:
-        page: PyMuPDF page object.
-        captions: All detected captions on this page (sorted by y_center).
-        caption_type: Which caption type to compute crops for ("table" or "figure").
-
-    Returns:
-        List of (caption, crop_bbox) tuples for matching captions only.
-    """
-    results: list[tuple[DetectedCaption, tuple[float, float, float, float]]] = []
-    page_x0 = page.rect.x0
-    page_x1 = page.rect.x1
-    page_y1 = page.rect.y1
-
-    for i, cap in enumerate(captions):
-        if cap.caption_type != caption_type:
-            continue
-
-        top = cap.bbox[1]
-
-        # Bottom boundary: next caption of any type, or page bottom
-        if i + 1 < len(captions):
-            bottom = captions[i + 1].bbox[1]
-        else:
-            bottom = page_y1
-
-        if bottom <= top:
-            continue
-
-        results.append((cap, (page_x0, top, page_x1, bottom)))
-
-    return results
 
 
 def rotated_size(

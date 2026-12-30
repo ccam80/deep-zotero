@@ -638,23 +638,18 @@ def run_stress_test():
                 vision_api=vision_api,
             )
             t_extract = time.perf_counter() - t0
-            n_pending = len(extraction.pending_vision.specs) if extraction.pending_vision else 0
             print(
                 f"{t_extract:.1f}s | {len(extraction.pages)}pp | "
                 f"{len(extraction.figures)}fig | "
-                f"{n_pending} table specs pending"
+                f"{len(extraction.pages)} pages for vision"
             )
             doc_data[item.item_key] = (extraction, item, short_name, gt, t_extract)
 
         # --- Phase 2b: Resolve vision batch (one API call for ALL papers) ---
         if vision_api:
-            from deep_zotero.pdf_processor import resolve_pending_vision
-            total_specs = sum(
-                len(ext.pending_vision.specs)
-                for ext, _, _, _, _ in doc_data.values()
-                if ext.pending_vision
-            )
-            print(f"\n  Resolving vision batch: {total_specs} tables across {len(doc_data)} papers...")
+            from deep_zotero.visuals import resolve_pending_vision
+            n_pages = sum(len(ext.pages) for ext, *_ in doc_data.values())
+            print(f"\n  Resolving vision batch: {n_pages} pages across {len(doc_data)} papers...")
             t_vision = time.perf_counter()
             resolve_pending_vision(
                 {k: v[0] for k, v in doc_data.items()},
@@ -1982,7 +1977,8 @@ def run_vision_only(paper_filter: str | None, db_path: Path):
             print(f"ERROR: paper {paper_filter} not found in corpus")
             sys.exit(1)
 
-    from deep_zotero.pdf_processor import extract_document, resolve_pending_vision
+    from deep_zotero.pdf_processor import extract_document
+    from deep_zotero.visuals import resolve_pending_vision
 
     api_key = os.environ.get("ANTHROPIC_API_KEY")
     if not api_key:
@@ -2008,17 +2004,11 @@ def run_vision_only(paper_filter: str | None, db_path: Path):
             images_dir=Path(__file__).parent.parent / "_stress_test_figures" / item.item_key,
             vision_api=vision_api,
         )
-        n_pending = len(extraction.pending_vision.specs) if extraction.pending_vision else 0
-        print(f"{n_pending} vision specs")
+        print(f"{len(extraction.pages)} pages")
         doc_data[item.item_key] = (extraction, item, short_name, gt)
 
     # Resolve vision batch
-    total_specs = sum(
-        len(ext.pending_vision.specs)
-        for ext, _, _, _ in doc_data.values()
-        if ext.pending_vision
-    )
-    print(f"  Resolving vision batch: {total_specs} specs...")
+    print(f"  Resolving vision batch: {len(doc_data)} papers...")
     resolve_pending_vision(
         {k: v[0] for k, v in doc_data.items()},
         vision_api,

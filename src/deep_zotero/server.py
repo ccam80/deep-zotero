@@ -852,14 +852,15 @@ def index_library(
     documents that are not in Zotero.
 
     To index papers you have just added to Zotero, pass their keys as item_key.
-    Pass a few keys per call, because you may wait 30 seconds or more per paper.
+    Pass a few keys per call, because you may wait 30 seconds or more per
+    paper, and a few minutes for the figures and tables.
 
     Args:
         force_reindex: Delete and rebuild index for all matching items
         limit: Maximum number of items to index (None = all)
         item_key: Index only this Zotero item key, or this list of keys
         title_pattern: Regex pattern to filter items by title (case-insensitive)
-        no_vision: Disable vision-based table extraction for this run
+        no_vision: Index text only for this run, without figures and tables
 
     Returns:
         Summary with counts of indexed/failed/skipped items, quality stats, and

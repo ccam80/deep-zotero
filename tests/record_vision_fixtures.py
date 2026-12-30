@@ -1,10 +1,10 @@
-"""Record live vision responses into tests/fixtures/vision_responses.json.
+"""Record live vision answers into tests/fixtures/vision_responses.json.
 
-Table extraction is vision-only, so offline tests need a recorded transcript to
-produce any tables at all. conftest replays this file through the real parser.
+You need these answers to test figures and tables offline. The replay in conftest
+sends them through the real request and parsing code.
 
-Re-record after any change to caption detection, crop geometry, the system
-prompt, or the model; a stale fixture raises a KeyError naming the table_id.
+Record again after you change a prompt, the model or how tables are cropped. A test
+raises a KeyError with the request ID if an answer is missing.
 
     .venv/Scripts/python.exe tests/record_vision_fixtures.py
 """
@@ -20,20 +20,6 @@ _TESTS_DIR = Path(__file__).parent
 _PAPERS_DIR = _TESTS_DIR / "fixtures" / "papers"
 _OUT_PATH = _TESTS_DIR / "fixtures" / "vision_responses.json"
 _PAPER_NAMES = ["noname1.pdf", "noname2.pdf", "noname3.pdf"]
-
-
-class _RecordingVisionAPI:
-    """Wraps a real VisionAPI, capturing every raw response by table_id."""
-
-    def __init__(self, inner):
-        self._inner = inner
-        self.recorded: dict[str, str] = {}
-
-    def extract_tables_batch(self, specs):
-        responses = self._inner.extract_tables_batch(specs)
-        for spec, resp in zip(specs, responses):
-            self.recorded[spec.table_id] = resp.raw_response
-        return responses
 
 
 def _resolve_api_key() -> str:
@@ -59,13 +45,22 @@ def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
     from deep_zotero.feature_extraction.vision_api import VisionAPI
-    from deep_zotero.pdf_processor import extract_document, resolve_pending_vision
+    from deep_zotero.pdf_processor import extract_document
+    from deep_zotero.visuals import resolve_pending_vision
 
-    api = _RecordingVisionAPI(
-        VisionAPI(
-            api_key=_resolve_api_key(),
-            cost_log_path=_TESTS_DIR / "_record_vision_costs.json",
-        )
+    recorded: dict[str, str] = {}
+
+    class RecordingVisionAPI(VisionAPI):
+        """VisionAPI that keeps every answer, by request ID."""
+
+        def _submit_and_poll(self, requests, **kwargs):
+            answers = super()._submit_and_poll(requests, **kwargs)
+            recorded.update(answers)
+            return answers
+
+    api = RecordingVisionAPI(
+        api_key=_resolve_api_key(),
+        cost_log_path=_TESTS_DIR / "_record_vision_costs.json",
     )
 
     # Stems, not filenames: the doc key lands in the Batch API custom_id, which
@@ -84,14 +79,14 @@ def main() -> int:
 
     _OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     _OUT_PATH.write_text(
-        json.dumps(api.recorded, indent=2, ensure_ascii=False, sort_keys=True),
+        json.dumps(recorded, indent=2, ensure_ascii=False, sort_keys=True),
         encoding="utf-8",
     )
 
-    print(f"\nRecorded {len(api.recorded)} responses to {_OUT_PATH}")
+    print(f"\nRecorded {len(recorded)} answers to {_OUT_PATH}")
     for stem, ext in extractions.items():
-        print(f"  {stem}: {len(ext.tables)} tables, grade {ext.completeness.grade}")
-    print(f"  session cost: ${api._inner.session_cost:.4f}")
+        print(f"  {stem}: {len(ext.figures)} figures, {len(ext.tables)} tables, grade {ext.completeness.grade}")
+    print(f"  session cost: ${api.session_cost:.4f}")
     return 0
 
 

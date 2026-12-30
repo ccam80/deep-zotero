@@ -354,9 +354,41 @@ class VectorStore:
 
         return sorted(chunks, key=lambda c: c.metadata['chunk_index'])
 
-    def delete_document(self, doc_id: str) -> None:
-        """Remove all chunks for a document."""
-        self.collection.delete(where={"doc_id": {"$eq": doc_id}})
+    @staticmethod
+    def _select(doc_id: str, chunk_types: list[str] | None) -> dict:
+        """Return a filter for a document's chunks, or for only its chunks of some types."""
+        if chunk_types is None:
+            return {"doc_id": {"$eq": doc_id}}
+        return {"$and": [{"doc_id": {"$eq": doc_id}}, {"chunk_type": {"$in": chunk_types}}]}
+
+    def delete_document(self, doc_id: str, chunk_types: list[str] | None = None) -> None:
+        """Remove a document's chunks, or only those of the given types."""
+        self.collection.delete(where=self._select(doc_id, chunk_types))
+
+    def get_text_chunks(self, doc_id: str) -> list[Chunk]:
+        """Return the text chunks of a document in reading order."""
+        found = self.collection.get(
+            where=self._select(doc_id, ["text"]), include=["documents", "metadatas"]
+        )
+        chunks = [
+            Chunk(
+                text=text,
+                chunk_index=meta["chunk_index"],
+                page_num=meta["page_num"],
+                char_start=meta["char_start"],
+                char_end=meta["char_end"],
+                section=meta["section"],
+                section_confidence=meta["section_confidence"],
+            )
+            for text, meta in zip(found["documents"], found["metadatas"], strict=True)
+        ]
+        return sorted(chunks, key=lambda c: c.chunk_index)
+
+    def set_visuals_version(self, doc_id: str, version: str) -> None:
+        """Record on a document's chunks which method extracted its figures and tables."""
+        ids = self.collection.get(where=self._select(doc_id, None), include=[])["ids"]
+        if ids:
+            self.collection.update(ids=ids, metadatas=[{"visuals_version": version}] * len(ids))
 
     def update_document_meta(self, doc_id: str, doc_meta: dict) -> bool:
         """
@@ -386,13 +418,13 @@ class VectorStore:
         self.collection.update(ids=ids, metadatas=[fields] * len(ids))
         return True
 
-    def snapshot_document(self, doc_id: str) -> dict:
-        """Copy a document's chunks, embeddings and metadata so restore_document can put them back."""
+    def snapshot_document(self, doc_id: str, chunk_types: list[str] | None = None) -> dict:
+        """Copy a document's chunks, or only those of the given types, for restore_document."""
         snap: dict = {"ids": [], "documents": [], "embeddings": [], "metadatas": []}
         offset = 0
         while True:
             page = self.collection.get(
-                where={"doc_id": {"$eq": doc_id}},
+                where=self._select(doc_id, chunk_types),
                 include=["documents", "embeddings", "metadatas"],
                 limit=METADATA_SCAN_BATCH,
                 offset=offset,

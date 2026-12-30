@@ -5,14 +5,16 @@ Semantic search over a Zotero library. PDFs are extracted (text, tables, figures
 ## What it extracts
 
 - **Text** — section-aware chunks with overlap, classified by document section (abstract, methods, results, etc.)
-- **Tables** — vision-based extraction via Claude Haiku 5.5. Each table is rendered to an image and transcribed to structured markdown (headers, rows, footnotes). Table extraction is vision-only: with vision disabled, or without an Anthropic key, no tables are extracted. In the page text you find an extracted table's caption instead of its cells. Install Tesseract to extract tables printed sideways on scanned pages.
-- **Figures** — detected with captions, extracted as PNGs, searchable by caption text.
+- **Tables** — transcribed to structured markdown (headers, rows, footnotes). In the page text you find an extracted table's caption instead of its cells. Install Tesseract to extract tables printed sideways on scanned pages.
+- **Figures** — saved as PNGs, searchable by caption text. Figures without a caption are left out.
+
+The indexer sends an image of every page to Claude Haiku 5.5, which locates the figures and tables and reads their captions. It then sends a close-up of each table to be transcribed. With vision disabled, or without an Anthropic key, you index text only.
 
 ## Requirements
 
 - Python 3.11+
 - A [Gemini API key](https://aistudio.google.com/app/apikey) for embeddings (unless using `embedding_provider: "local"`)
-- An [Anthropic API key](https://console.anthropic.com/) for vision-based table extraction (optional but recommended)
+- An [Anthropic API key](https://console.anthropic.com/) for extracting figures and tables (optional but recommended)
 - **Zotero 8** with PDFs in `storage/`. Citation keys are read from Zotero's native `citationKey` field, which earlier versions do not have — on Zotero 7 every citation key comes back empty.
 - **Tesseract-OCR** — only needed to OCR scanned / image-only PDF pages. Install [Tesseract](https://github.com/tesseract-ocr/tesseract) with the language data you need, then set the `TESSDATA_PREFIX` environment variable to its `tessdata` directory (e.g. `C:\Program Files\Tesseract-OCR\tessdata`). PyMuPDF locates the OCR data via that variable; without it, scanned pages are skipped (`"OCR disabled because Tesseract language data not found."`). Text-based PDFs do not need Tesseract.
 
@@ -57,10 +59,10 @@ A config file takes precedence over the environment wherever both supply a setti
 **Gemini (required for default embeddings):**
 Get a key at [aistudio.google.com/app/apikey](https://aistudio.google.com/app/apikey). Set it as `gemini_api_key` in config or `GEMINI_API_KEY` env var. If you don't want to use Gemini, set `"embedding_provider": "local"` to use ChromaDB's built-in all-MiniLM-L6-v2 model (no API key needed, lower quality).
 
-**Anthropic (required for vision table extraction):**
-Get a key at [console.anthropic.com](https://console.anthropic.com/). Set it as `anthropic_api_key` in config or `ANTHROPIC_API_KEY` env var. Table extraction is vision-only — without this key, text and figures are still indexed but **no tables are extracted**. Vision extraction uses the Anthropic Batch API with Claude Haiku 5.5 — cost is less than $0.01 per table, with prompt caching reducing cost on large batches.
+**Anthropic (required for figures and tables):**
+Get a key at [console.anthropic.com](https://console.anthropic.com/). Set it as `anthropic_api_key` in config or `ANTHROPIC_API_KEY` env var. Without this key, text is still indexed but **no figures or tables are extracted**. The indexer uses the Anthropic Batch API with Claude Haiku 5.5. Expect to pay about $0.30 per 1,000 pages, plus less than $0.01 per table.
 
-To disable vision extraction entirely:
+To index text only:
 
 ```json
 {
@@ -94,13 +96,24 @@ CLI options:
 | `--limit N` | Only index N items |
 | `--item-key KEY [KEY ...]` | Index only these Zotero items |
 | `--title PATTERN` | Regex filter on title (case-insensitive) |
-| `--no-vision` | Skip vision table extraction for this run |
+| `--no-vision` | Index text only for this run, without figures and tables |
+| `--update-visuals` | Update the figures and tables of indexed papers instead of indexing (see below) |
 | `--config PATH` | Use a different config file |
 | `-v` | Debug logging |
 
 The indexer is incremental — it only processes items not already in the index. If you change a citation key, title or tag in Zotero, run the indexer again to update it in the index. When you run the indexer without `--item-key` or `--title`, it also removes the papers that are not in Zotero. A PDF needs a parent item in Zotero to be indexed. Use `--force` after changing `chunk_size`, `embedding_dimensions`, or `ocr_language`.
 
 You can also trigger indexing from the MCP client via the `index_library` tool.
+
+#### Update figures and tables
+
+Use `--update-visuals` for papers that you indexed without vision, or with an older version that extracted figures and tables differently:
+
+```bash
+deep-zotero-index --update-visuals
+```
+
+You keep the text and its embeddings, and pay only for vision and for embedding the figures and tables. Add `--limit`, `--item-key` or `--title` to update some papers first. If you stop the update, run it again to continue with the remaining papers. Do not index papers while it runs.
 
 ### 5. Check it works
 
@@ -144,8 +157,8 @@ For scanned-page OCR, `TESSDATA_PREFIX` (see [Requirements](#requirements)) must
 
 | Field | Default | Description |
 |---|---|---|
-| `vision_enabled` | `true` | Enable vision table extraction during indexing |
-| `vision_model` | `"claude-haiku-5-5"` | Anthropic model for table transcription |
+| `vision_enabled` | `true` | Extract figures and tables during indexing. If `false`, index text only |
+| `vision_model` | `"claude-haiku-5-5"` | Anthropic model that locates figures and tables and transcribes tables. Use a model that accepts high-resolution images |
 | `anthropic_api_key` | `null` | Falls back to `ANTHROPIC_API_KEY` env var |
 
 ### Reranking
