@@ -23,7 +23,7 @@ _MAX_DPI = 600
 # at most this share of the smaller box lies outside the other.
 _MAX_BOX_DIFFERENCE = 0.1
 
-# We keep an item that only one answer has when the settled items cover less than this
+# We keep an item that only one answer has when the other items cover less than this
 # share of its box.
 _MIN_COVERED_SHARE = 0.5
 
@@ -248,7 +248,7 @@ class PageAnswer(Answer):
         """Return the answer that keeps what two answers agree on and settles the rest.
 
         Keep the items that both answers have. Add the items of the settled answer. Keep an
-        item that only one answer has if the settled items leave most of its box empty, so
+        item that only one answer has if the other items leave most of its box empty, so
         that settling can redraw an item but cannot remove it.
 
         Parameters
@@ -270,7 +270,7 @@ class PageAnswer(Answer):
         ]
         for item in [*theirs, *mine]:
             box = pymupdf.Rect(item.bbox)
-            covered = sum(abs(box & pymupdf.Rect(new.bbox)) for new in added)
+            covered = sum(abs(box & pymupdf.Rect(kept.bbox)) for kept in agreed + added)
             if covered < _MIN_COVERED_SHARE * abs(box):
                 added.append(item)
         return PageAnswer(
