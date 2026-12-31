@@ -249,11 +249,13 @@ class TestLocating:
             assert item.caption == "Fig. 1. A plot"
             assert item.caption_bbox is None
 
-    def test_page_is_sent_twice_with_the_same_request(self, specs):
+    def test_page_is_sent_twice_with_requests_that_differ_only_in_their_last_line(self, specs):
         _read_items, [first, *_] = _read(specs[1:2], lambda request: _located())
 
         assert [_role(r) for r in first] == ["a", "b"]
-        assert first[0]["params"] == first[1]["params"]
+        assert _content(first[0])[:-1] == _content(first[1])[:-1]
+        assert _content(first[0])[-1] != _content(first[1])[-1]
+        assert "cache_control" in _content(first[0])[-2]
         assert "page 2 of 3" in _texts(first[0])
         assert "Words on page 2" in _texts(first[0])
         assert "stage 1" in _texts(first[0])
@@ -262,7 +264,7 @@ class TestLocating:
         _read_items, [[request, _], *_] = _read(specs[:1], lambda request: _located())
 
         [instructions] = request["params"]["system"]
-        _image_block, page_text, *_, last = _content(request)
+        _image_block, page_text, *_, last, _reading = _content(request)
         assert all("cache_control" in block for block in (instructions, page_text, last))
 
     def test_pages_on_which_the_answers_agree_are_not_asked_about_again(self, specs):
@@ -432,7 +434,7 @@ class TestReading:
 
         assert [t.rows for t in tables] == [ROWS, ROWS]
         assert [r["custom_id"].rsplit("__", 2)[1:] for r in reading] == [["t0", "a"], ["t0", "b"], ["t1", "a"], ["t1", "b"]]
-        page_image, _page_text, _instruction, first = _content(reading[0])
+        page_image, _page_text, _instruction, first, _reading = _content(reading[0])
         second = _content(reading[2])[3]
         first, second = _image(first), _image(second)
         assert "stage 2" in _texts(reading[0])
@@ -459,7 +461,7 @@ class TestReading:
 
         _read_items, [_located_round, reading] = _read([PageSpec("doc__page1", path, 1)], answer)
 
-        assert reading[0]["params"] == reading[1]["params"]
+        assert _content(reading[0])[:-1] == _content(reading[1])[:-1]
         image = _image(_content(reading[0])[3])
         # Expect white above the caption, and the white gap between the caption and the table.
         column = [image.pixel(image.width // 2, y)[0] < 128 for y in range(image.height)]

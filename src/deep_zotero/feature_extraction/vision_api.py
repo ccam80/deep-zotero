@@ -89,6 +89,9 @@ _CACHED = {"type": "ephemeral"}
 # We add this many points around a table and its caption, so that text beside the box is in the image.
 _TABLE_MARGIN = 48.0
 
+# Last line of each of the two requests that ask the same question.
+_READINGS = {"a": "This is reading 1 of 2.", "b": "This is reading 2 of 2."}
+
 _MAX_EXTRA_PAGES = 4
 _MAX_ZOOMS = 8
 
@@ -513,7 +516,7 @@ class VisionAPI:
                         doc.close()
                     doc = pymupdf.open(str(job.spec.pdf_path))
                 try:
-                    messages, views[job.key] = self._build_messages(doc, job)
+                    messages, views[job.key] = self._build_messages(doc, job, role)
                 except Exception as exc:
                     logger.warning(
                         "Could not render page %d of %s: %s", job.spec.page_num, doc.name, exc,
@@ -534,7 +537,9 @@ class VisionAPI:
             if doc is not None:
                 doc.close()
 
-    def _build_messages(self, doc: pymupdf.Document, job: _Job) -> tuple[list[dict], PageView]:
+    def _build_messages(
+        self, doc: pymupdf.Document, job: _Job, role: str,
+    ) -> tuple[list[dict], PageView]:
         """Return the messages of a job's request, and the view of its page image.
 
         Start with the page image and its text, marked for the cache, because every request
@@ -603,6 +608,10 @@ class VisionAPI:
             ]
         # Cache the whole request because the other answer and any later turn repeat it.
         messages[-1]["content"][-1]["cache_control"] = _CACHED
+        if role in _READINGS:
+            # Give each of the two requests its own last line, after the cached part, because
+            # identical requests in one batch often return the same answer.
+            messages[-1]["content"].append({"type": "text", "text": _READINGS[role]})
         return messages, view
 
     def _ask(self, asks: list[tuple[_Job, str]]) -> dict[tuple[str, str], Answer]:
