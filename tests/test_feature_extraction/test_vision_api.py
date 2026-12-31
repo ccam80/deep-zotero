@@ -283,6 +283,26 @@ class TestLocating:
         assert "Fig. 1. One" in _texts(second[0]) and "Fig. 1. Other" in _texts(second[0])
         assert [i.caption for i in read[0]] == ["Fig. 1. Settled"]
 
+    def test_items_of_both_answers_are_kept_and_the_others_are_settled(self, specs):
+        both = _item(caption="Fig. 1. Both", box=(100, 200, 300, 400))
+        one = _item("table", (100, 600, 300, 700), "Table 1. One")
+        other = _item("table", (100, 600, 300, 800), "Table 1. Other")
+        lone = _item(caption="", box=(400, 100, 500, 200))
+        redrawn = _item("table", (100, 600, 300, 760), "Table 1. Settled")
+        answers = _by_role(a=_located(both, one, lone), b=_located(both, other), settle=_located(redrawn))
+
+        read, [_first, second, *_reading] = _read(specs[:1], answers)
+
+        text = _texts(second[0])
+        assert text.index("Fig. 1. Both") < text.index("Only answer A") < text.index("Table 1. One")
+        # Expect the lone item too, because the settled answer has nothing in its place.
+        assert [i.caption for i in read[0]] == ["Fig. 1. Both", "Table 1. Settled", ""]
+
+    def test_item_without_a_usable_box_has_the_box_of_the_page(self, specs):
+        read, _ = _read(specs[:1], lambda request: _located(_item(box=())))
+
+        assert read[0][0].bbox == pytest.approx((0, 0, 600, 800))
+
     def test_second_answer_is_kept_if_the_model_settles_nothing(self, specs):
         answers = _by_role(a=_located(_item(caption="Fig. 1. One")), b=_located(_item(caption="Fig. 1. Other")))
 
@@ -419,7 +439,7 @@ class TestReading:
         assert first.width > wide.width * _image(page_image).width / 600
         assert first.pixel(first.width // 2, first.height // 2)[0] < 128
 
-    def test_two_copies_are_read_from_images_of_different_widths_that_include_the_caption(self, tmp_path):
+    def test_two_copies_are_read_from_one_image_that_includes_the_caption(self, tmp_path):
         path = tmp_path / "table.pdf"
         table, caption = pymupdf.Rect(200, 300, 400, 400), pymupdf.Rect(200, 250, 400, 270)
         with pymupdf.open() as doc:
@@ -437,17 +457,12 @@ class TestReading:
 
         _read_items, [_located_round, reading] = _read([PageSpec("doc__page1", path, 1)], answer)
 
-        first, second = (_image(_content(request)[3]) for request in reading)
-        # Expect white above the caption in both images, and more of it in the second.
-        white_rows = [
-            next(y for y in range(image.height) if image.pixel(image.width // 2, y)[0] < 128) / image.height
-            for image in (first, second)
-        ]
-        assert 0 < white_rows[0] < white_rows[1]
-        # Expect the white gap between the caption and the table in both images.
-        for image in (first, second):
-            column = [image.pixel(image.width // 2, y)[0] < 128 for y in range(image.height)]
-            assert sum(a != b for a, b in zip(column, column[1:])) == 4
+        assert reading[0]["params"] == reading[1]["params"]
+        image = _image(_content(reading[0])[3])
+        # Expect white above the caption, and the white gap between the caption and the table.
+        column = [image.pixel(image.width // 2, y)[0] < 128 for y in range(image.height)]
+        assert not column[0]
+        assert sum(a != b for a, b in zip(column, column[1:])) == 4
 
     def test_model_settles_two_copies_that_differ(self, specs):
         other = [["Group", "Mean"], ["A", "0.5"]]
@@ -461,6 +476,35 @@ class TestReading:
         assert _is_for_table(settling[0]) and _role(settling[0]) == "settle"
         assert "0.5" in _texts(settling[0])
         assert (read[0][0].rows, read[0][0].notes) == (ROWS, "settled")
+
+    def test_only_the_cells_that_differ_are_settled_when_the_grids_match(self, specs):
+        other = [["Group", "Mean"], ["Totals", "all"], ["A", "0.5"]]
+        answers = _by_role(
+            a=_located(self._table()), b=_located(self._table()),
+            table_a=_cells(), table_b=_cells(other, notes="SD"),
+            table_settle=json.dumps({"cells": ["none", "-0.5"], "notes": "SD.", "continued": True, **_requests()}),
+        )
+
+        read, [_located_round, _reading, settling] = _read(specs[:1], answers)
+
+        text = _texts(settling[0])
+        assert "Row 2, column 2" in text and "Row 3, column 2" in text and "Row 1" not in text
+        table = read[0][0]
+        assert table.rows == [["Group", "Mean"], ["Totals", "none"], ["A", "-0.5"]]
+        # Expect the settled notes because the copies differ on them, and the continued mark of both copies.
+        assert (table.notes, table.continued) == ("SD.", False)
+
+    def test_second_copy_is_kept_if_the_model_settles_another_number_of_cells(self, specs):
+        other = [["Group", "Mean"], ["Totals", ""], ["A", "0.5"]]
+        answers = _by_role(
+            a=_located(self._table()), b=_located(self._table()),
+            table_a=_cells(), table_b=_cells(other),
+            table_settle=json.dumps({"cells": [], "notes": "", "continued": False, **_requests()}),
+        )
+
+        read, _ = _read(specs[:1], answers)
+
+        assert read[0][0].rows == other
 
     def test_table_without_a_copy_has_no_cells(self, specs):
         located = _located(self._table())

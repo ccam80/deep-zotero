@@ -49,14 +49,15 @@ def _extract(pdf: Path, api: FakeAPI, images_dir: Path | None = None):
 
 
 class TestFigures:
-    def test_captioned_figures_are_saved_and_the_others_left_out(self, pdf: Path, tmp_path: Path):
+    def test_figures_are_saved_with_or_without_a_caption(self, pdf: Path, tmp_path: Path):
         figure = PageItem("figure", BOX, "Fig. 1. Plot", None)
         photo = PageItem("figure", BOX, "", None)
 
         found = _extract(pdf, FakeAPI([[photo, figure], [figure, figure]]), tmp_path / "images")
 
-        assert [(f.page_num, f.figure_index) for f in found.figures] == [(1, 0), (2, 1), (2, 2)]
-        assert len({f.image_path for f in found.figures}) == 3
+        assert [(f.page_num, f.figure_index) for f in found.figures] == [(1, 0), (1, 1), (2, 2), (2, 3)]
+        assert all(f.caption for f in found.figures)
+        assert len({f.image_path for f in found.figures}) == 4
         assert all(f.image_path.stat().st_size for f in found.figures)
 
     def test_figure_box_has_a_margin_within_the_page(self, pdf: Path):

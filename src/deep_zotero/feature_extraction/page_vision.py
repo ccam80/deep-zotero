@@ -23,6 +23,10 @@ _MAX_DPI = 600
 # at most this share of the smaller box lies outside the other.
 _MAX_BOX_DIFFERENCE = 0.1
 
+# We keep an item that only one answer has when the settled items cover less than this
+# share of its box.
+_MIN_COVERED_SHARE = 0.5
+
 PAGE_SYSTEM = """You read the figures and tables of a document, one page at a time. The work has \
 two stages, and each request says which stage it is.
 
@@ -36,7 +40,8 @@ First give turn, the clockwise degrees by which to turn the image you see so tha
 and tables are upright. For most pages this is 0. If it is not 0, you get the page again, \
 turned. If that image is still not upright, give the turn it needs.
 
-Return every figure and every table on the page. For each one give:
+Return every figure and every table on the page. A table of contents is not a table. \
+For each one give:
 - kind: "figure" or "table".
 - box: the box around the whole figure or table, with all of its panels, headings, labels \
 and notes.
@@ -59,15 +64,17 @@ Copy the table as a grid. Give one list for each printed row, from the top, with
 rows first. In each list give one string for each column, from the left, so that the cells of \
 a printed column have the same position in every row. Copy the text of each cell as printed. \
 Use "" for an empty cell. For a cell that spans several columns or rows, put its text in its \
-first position and "" in the others. Write in LaTeX what plain text cannot show, such as \
-superscripts and fractions. Leave out no text of the table: all of it goes in a cell or in the \
-notes. Do not add, move, merge, split or relabel anything.
+first position and "" in the others. Write a cell that has any mathematical content entirely \
+in LaTeX, without $ signs. A cell that holds only a number stays plain text, and a plus or \
+minus sign does not make it mathematical. In the notes, write mathematical content in LaTeX \
+between $ signs. Leave out no text of the table: all of it goes in a cell or in the notes. Do \
+not add, move, merge, split or relabel anything.
 
 Settling a difference.
 
-Each stage is done twice. If the two answers differ, a request shows you both. Look at the \
-images again, check each difference against them, and give the correct answer. Either answer \
-can be wrong, and both can be.
+Each stage is done twice. What the two answers agree on is kept as it is. Where they differ, \
+a request shows you the points on which they differ. Look at the images again and give what \
+is printed for each of those points. Either answer can be wrong, and both can be.
 
 Asking for more.
 
@@ -113,6 +120,13 @@ LOCATE_SCHEMA = _object({
 })
 READ_SCHEMA = _object({
     "rows": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
+    "notes": {"type": "string"},
+    "continued": {"type": "boolean"},
+    **_REQUEST_PROPERTIES,
+})
+# Answer that settles the cells on which two copies of a table with the same grid differ.
+SETTLE_CELLS_SCHEMA = _object({
+    "cells": {"type": "array", "items": {"type": "string"}},
     "notes": {"type": "string"},
     "continued": {"type": "boolean"},
     **_REQUEST_PROPERTIES,
@@ -203,15 +217,66 @@ class PageAnswer(Answer):
         Compare the turn, the number of items, and for each pair of items the kind, the
         caption without its spaces, the number, the continued mark and the box.
         """
-        if self.turn != other.turn or len(self.items) != len(other.items):
-            return False
-        left = list(other.items)
+        _agreed, mine, theirs = self.split(other)
+        return self.turn == other.turn and not mine and not theirs
+
+    def split(self, other: PageAnswer) -> tuple[list[PageItem], list[PageItem], list[PageItem]]:
+        """Return the items that both answers have, and those that only each one has.
+
+        Returns
+        -------
+        agreed : list of PageItem
+            Items of this answer that the other answer describes in the same way.
+        mine : list of PageItem
+            Items that only this answer has.
+        theirs : list of PageItem
+            Items that only the other answer has.
+        """
+        agreed: list[PageItem] = []
+        mine: list[PageItem] = []
+        theirs = list(other.items)
         for item in self.items:
-            match = next((o for o in left if _is_same_item(item, o)), None)
+            match = next((o for o in theirs if _is_same_item(item, o)), None)
             if match is None:
-                return False
-            left.remove(match)
-        return True
+                mine.append(item)
+            else:
+                agreed.append(item)
+                theirs.remove(match)
+        return agreed, mine, theirs
+
+    def settle(self, other: PageAnswer, settled: PageAnswer) -> PageAnswer:
+        """Return the answer that keeps what two answers agree on and settles the rest.
+
+        Keep the items that both answers have. Add the items of the settled answer. Keep an
+        item that only one answer has if the settled items leave most of its box empty, so
+        that settling can redraw an item but cannot remove it.
+
+        Parameters
+        ----------
+        other : PageAnswer
+            Second answer, with the same turn as this one.
+        settled : PageAnswer
+            Answer of the model for the items that only one answer has.
+
+        Returns
+        -------
+        PageAnswer
+            Settled answer, with the requests of ``settled``.
+        """
+        agreed, mine, theirs = self.split(other)
+        added = [
+            item for item in settled.items
+            if not any(_is_same_box(item.bbox, kept.bbox) for kept in agreed)
+        ]
+        for item in [*theirs, *mine]:
+            box = pymupdf.Rect(item.bbox)
+            covered = sum(abs(box & pymupdf.Rect(new.bbox)) for new in added)
+            if covered < _MIN_COVERED_SHARE * abs(box):
+                added.append(item)
+        return PageAnswer(
+            raw_text=settled.raw_text, pages=settled.pages, zooms=settled.zooms,
+            items=agreed + added, turn=self.turn,
+        )
 
 
 @dataclass
@@ -224,30 +289,56 @@ class TableAnswer(Answer):
 
     def agrees_with(self, other: TableAnswer) -> bool:
         """Return True if two answers have the same cells, notes and continued mark, spaces aside."""
-        def squeeze(text: str) -> str:
-            return "".join(text.split())
-
-        mine = [[squeeze(cell) for cell in row] for row in self.rows]
-        theirs = [[squeeze(cell) for cell in row] for row in other.rows]
         return (
-            mine == theirs
-            and squeeze(self.notes) == squeeze(other.notes)
+            self.disputed_cells(other) == []
+            and self.has_same_notes(other)
             and self.continued == other.continued
         )
+
+    def has_same_notes(self, other: TableAnswer) -> bool:
+        """Return True if two answers have the same notes, spaces aside."""
+        return _squeeze(self.notes) == _squeeze(other.notes)
+
+    def disputed_cells(self, other: TableAnswer) -> list[tuple[int, int]] | None:
+        """Return the row and column of each cell on which two answers differ, spaces aside.
+
+        Returns
+        -------
+        list of (int, int) or None
+            Positions counted from 0, or None if the two grids have different shapes.
+        """
+        if [len(row) for row in self.rows] != [len(row) for row in other.rows]:
+            return None
+        return [
+            (r, c)
+            for r, (mine, theirs) in enumerate(zip(self.rows, other.rows))
+            for c, (a, b) in enumerate(zip(mine, theirs))
+            if _squeeze(a) != _squeeze(b)
+        ]
+
+
+def _squeeze(text: str) -> str:
+    """Return text without its spaces."""
+    return "".join(text.split())
+
+
+def _is_same_box(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> bool:
+    """Return True if two boxes differ by at most ``_MAX_BOX_DIFFERENCE`` in area and overlap."""
+    first, second = pymupdf.Rect(a), pymupdf.Rect(b)
+    small, large = sorted((abs(first), abs(second)))
+    return (
+        large - small <= _MAX_BOX_DIFFERENCE * large
+        and abs(first & second) >= (1 - _MAX_BOX_DIFFERENCE) * small
+    )
 
 
 def _is_same_item(a: PageItem, b: PageItem) -> bool:
     """Return True if two answers describe one figure or table in the same way."""
     if (a.kind, a.number, a.continued) != (b.kind, b.number, b.continued):
         return False
-    if "".join(a.caption.split()) != "".join(b.caption.split()):
+    if _squeeze(a.caption) != _squeeze(b.caption):
         return False
-    first, second = pymupdf.Rect(a.bbox), pymupdf.Rect(b.bbox)
-    small, large = sorted((abs(first), abs(second)))
-    return (
-        large - small <= _MAX_BOX_DIFFERENCE * large
-        and abs(first & second) >= (1 - _MAX_BOX_DIFFERENCE) * small
-    )
+    return _is_same_box(a.bbox, b.bbox)
 
 
 def load_page(doc: pymupdf.Document, page_num: int) -> pymupdf.Page:
@@ -355,20 +446,23 @@ def parse_page_response(raw_text: str, view: PageView) -> PageAnswer | None:
     """
     try:
         answer = json.loads(raw_text)
+        boxes = [view.to_page(item["box"]) for item in answer["items"]]
+        if None in boxes:
+            logger.warning("An item has no usable box, so it gets the box of the whole page")
         items = [
             PageItem(
                 kind=item["kind"],
-                bbox=view.to_page(item["box"]),
+                bbox=box or view.rect,
                 caption=" ".join(item["caption"].split()),
                 caption_bbox=view.to_page(item["caption_box"]),
                 number=item["number"].strip(),
                 continued=item["continued"] and item["kind"] == "table",
             )
-            for item in answer["items"]
+            for item, box in zip(answer["items"], boxes)
         ]
         return PageAnswer(
             raw_text=raw_text,
-            items=[item for item in items if item.bbox is not None],
+            items=items,
             turn=int(answer["turn"]),
             **_parse_requests(answer, view),
         )
@@ -403,4 +497,51 @@ def parse_table_response(raw_text: str, view: PageView) -> TableAnswer | None:
         )
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         logger.warning("Could not parse a table response: %s", exc)
+        return None
+
+
+def parse_cells_response(
+    raw_text: str, view: PageView, first: TableAnswer, second: TableAnswer,
+) -> TableAnswer | None:
+    """Convert the model's answer for the disputed cells of a table to the settled table.
+
+    Keep every cell, the notes and the continued mark on which the two copies agree, and
+    take the rest from the model's answer.
+
+    Parameters
+    ----------
+    raw_text : str
+        Answer that follows ``SETTLE_CELLS_SCHEMA``.
+    view : PageView
+        View returned by ``render_page`` for the page image that the model saw.
+    first, second : TableAnswer
+        Two copies of the table with the same grid.
+
+    Returns
+    -------
+    TableAnswer or None
+        Settled table, or None if you cannot use the answer.
+    """
+    try:
+        answer = json.loads(raw_text)
+        disputed = first.disputed_cells(second)
+        if len(answer["cells"]) != len(disputed):
+            logger.warning(
+                "The model settled %d cells of %d", len(answer["cells"]), len(disputed),
+            )
+            return None
+        rows = [list(row) for row in first.rows]
+        for (r, c), text in zip(disputed, answer["cells"]):
+            rows[r][c] = " ".join(text.split())
+        return TableAnswer(
+            raw_text=raw_text,
+            rows=rows,
+            notes=first.notes if first.has_same_notes(second) else " ".join(answer["notes"].split()),
+            continued=(
+                first.continued if first.continued == second.continued else bool(answer["continued"])
+            ),
+            **_parse_requests(answer, view),
+        )
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        logger.warning("Could not parse a settling response: %s", exc)
         return None

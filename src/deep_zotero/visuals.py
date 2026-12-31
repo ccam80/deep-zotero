@@ -146,7 +146,7 @@ def _add_margin(
 def _build_figures(
     doc: pymupdf.Document, work: PendingVisionWork, items: dict[int, list[PageItem]]
 ) -> list[ExtractedFigure]:
-    """Return the captioned figures of a document, and save their images.
+    """Return the figures of a document, and save their images.
 
     Parameters
     ----------
@@ -160,13 +160,12 @@ def _build_figures(
     Returns
     -------
     list of ExtractedFigure
-        Figures in page order. Figures without a caption are left out because you
-        cannot search for them.
+        Figures in page order. A figure without a caption gets a caption that names its page.
     """
     figures: list[ExtractedFigure] = []
     for page_num, page_items in items.items():
-        captioned = [i for i in page_items if i.kind == "figure" and i.caption]
-        for position, item in enumerate(captioned):
+        on_page = [i for i in page_items if i.kind == "figure"]
+        for position, item in enumerate(on_page):
             bbox = _add_margin(load_page(doc, page_num), item.bbox)
             image_path = None
             if work.images_dir is not None:
@@ -175,7 +174,9 @@ def _build_figures(
                 page_num=page_num,
                 figure_index=len(figures),
                 bbox=bbox,
-                caption=_normalize_ligatures(item.caption),
+                caption=_normalize_ligatures(
+                    item.caption or f"{SYNTHETIC_CAPTION_PREFIX}figure on page {page_num}"
+                ),
                 image_path=image_path,
                 number=item.number,
             ))

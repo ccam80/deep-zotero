@@ -20,6 +20,7 @@ from .page_vision import (
     LOCATE_SCHEMA,
     PAGE_SYSTEM,
     READ_SCHEMA,
+    SETTLE_CELLS_SCHEMA,
     Answer,
     PageAnswer,
     PageItem,
@@ -27,6 +28,7 @@ from .page_vision import (
     PageView,
     TableAnswer,
     load_page,
+    parse_cells_response,
     parse_page_response,
     parse_table_response,
     render_page,
@@ -84,13 +86,11 @@ _MAX_EXTRA_TURNS = 2
 # Anthropic keeps a cached part of a request for five minutes, which covers the requests of one batch.
 _CACHED = {"type": "ephemeral"}
 
-# We add this many points around a table and its caption in the image for the first copy,
-# and in the image for every other request, so that text beside the box is in the image.
-_TABLE_MARGINS = (24.0, 48.0)
+# We add this many points around a table and its caption, so that text beside the box is in the image.
+_TABLE_MARGIN = 48.0
 
 _MAX_EXTRA_PAGES = 4
 _MAX_ZOOMS = 8
-_MAX_TABLES = 12
 
 # The Batch API accepts at most this many requests in a batch.
 _MAX_BATCH_REQUESTS = 100_000
@@ -153,6 +153,43 @@ class _Job:
     rivals: tuple[Answer, Answer] | None = None  # Two answers that differ, for the model to settle
     thread: list[Answer] = field(default_factory=list)  # Answers that asked to see more, in order
 
+    @property
+    def settles_items(self) -> bool:
+        """Return True if the request settles the items that only one of two located answers has."""
+        return self.table is None and self.rivals is not None and self.rivals[0].turn == self.rivals[1].turn
+
+    @property
+    def settles_cells(self) -> bool:
+        """Return True if the request settles the cells on which two copies with one grid differ."""
+        return (
+            self.table is not None
+            and self.rivals is not None
+            and self.rivals[0].disputed_cells(self.rivals[1]) is not None
+        )
+
+    @property
+    def schema(self) -> dict:
+        """Return the schema of the answer to the request."""
+        if self.table is None:
+            return LOCATE_SCHEMA
+        return SETTLE_CELLS_SCHEMA if self.settles_cells else READ_SCHEMA
+
+    def parse(self, text: str, view: PageView) -> Answer | None:
+        """Convert the model's answer to the request, or return None if you cannot use it.
+
+        For a request that settles two answers, return the answer that keeps what the two
+        agree on.
+        """
+        if self.settles_cells:
+            return parse_cells_response(text, view, *self.rivals)
+        if self.table is not None:
+            return parse_table_response(text, view)
+        answer = parse_page_response(text, view)
+        if answer is not None and self.settles_items:
+            first, second = self.rivals
+            return first.settle(second, answer)
+        return answer
+
 
 # Generator that yields the next requests for a page or a table, as jobs with roles, and to
 # which you send the answers by role.
@@ -178,6 +215,73 @@ def _image_block(image: pymupdf.Pixmap) -> dict:
     """Return an image as content for a message."""
     data = base64.b64encode(image.tobytes("png")).decode("ascii")
     return {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}}
+
+
+def _quote(value: object) -> str:
+    """Return a value as JSON, so that the model sees where each text starts and ends."""
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _settling_text(job: _Job, view: PageView) -> str:
+    """Return the part of a request that shows the model the points on which two answers differ.
+
+    Parameters
+    ----------
+    job : _Job
+        Job with two answers that differ.
+    view : PageView
+        View of the page image in the request.
+    """
+    first, second = job.rivals
+    if job.settles_items:
+        def describe(items: list[PageItem]) -> str:
+            return "\n".join(
+                _quote({
+                    "kind": item.kind, "box": view.to_pixels(item.bbox), "caption": item.caption,
+                    "number": item.number, "continued": item.continued,
+                })
+                for item in items
+            ) or "None."
+
+        agreed, only_first, only_second = first.split(second)
+        return (
+            "Two answers to this request differ.\n\n"
+            f"Both answers have these items, which are kept as they are:\n{describe(agreed)}\n\n"
+            f"Only answer A has these items:\n{describe(only_first)}\n\n"
+            f"Only answer B has these items:\n{describe(only_second)}\n\n"
+            "Look again at the areas of the page image that those items cover. Return in items "
+            "the figures and tables that are printed there, and none of the items that are kept. "
+            f"Give turn as {first.turn}."
+        )
+    if job.settles_cells:
+        cells = [
+            f"{n}. Row {r + 1}, column {c + 1}. A: {_quote(first.rows[r][c])} B: {_quote(second.rows[r][c])}"
+            for n, (r, c) in enumerate(first.disputed_cells(second), 1)
+        ]
+        notes = (
+            'The notes are kept, so give "" for notes.' if first.has_same_notes(second)
+            else f"The notes differ. A: {_quote(first.notes)} B: {_quote(second.notes)} "
+            "Give the notes as printed."
+        )
+        continued = (
+            f"Give continued as {_quote(first.continued)}." if first.continued == second.continued
+            else f"The answers differ on continued: A gives {_quote(first.continued)} and B gives "
+            f"{_quote(second.continued)}. Give the correct value."
+        )
+        return (
+            "Two answers to this request have the same grid. Answer A has these rows:\n"
+            f"{_quote(first.rows)}\n\n"
+            "The answers differ in the cells below, with rows and columns counted from 1. "
+            "Every other cell is kept as it is.\n" + ("\n".join(cells) or "None.") + "\n\n"
+            "Check each listed cell against the images. Return in cells the text of each listed "
+            f"cell, in the order of the list. {notes} {continued}"
+        )
+    return (
+        "Two answers to this request differ.\n\n"
+        f"Answer A:\n{first.raw_text}\n\nAnswer B:\n{second.raw_text}\n\n"
+        "Settle the difference: check each point on which they differ against the "
+        "images, and give the correct answer."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -409,13 +513,12 @@ class VisionAPI:
                         doc.close()
                     doc = pymupdf.open(str(job.spec.pdf_path))
                 try:
-                    messages, views[job.key] = self._build_messages(doc, job, role)
+                    messages, views[job.key] = self._build_messages(doc, job)
                 except Exception as exc:
                     logger.warning(
                         "Could not render page %d of %s: %s", job.spec.page_num, doc.name, exc,
                     )
                     continue
-                schema = LOCATE_SCHEMA if job.table is None else READ_SCHEMA
                 yield {
                     "custom_id": build_custom_id(job.key, _role(role, job.turn)),
                     "params": {
@@ -423,7 +526,7 @@ class VisionAPI:
                         "max_tokens": _MAX_TOKENS,
                         # Cache the instructions because every request starts with them.
                         "system": [{"type": "text", "text": PAGE_SYSTEM, "cache_control": _CACHED}],
-                        "output_config": {"format": {"type": "json_schema", "schema": schema}},
+                        "output_config": {"format": {"type": "json_schema", "schema": job.schema}},
                         "messages": messages,
                     },
                 }
@@ -431,9 +534,7 @@ class VisionAPI:
             if doc is not None:
                 doc.close()
 
-    def _build_messages(
-        self, doc: pymupdf.Document, job: _Job, role: str,
-    ) -> tuple[list[dict], PageView]:
+    def _build_messages(self, doc: pymupdf.Document, job: _Job) -> tuple[list[dict], PageView]:
         """Return the messages of a job's request, and the view of its page image.
 
         Start with the page image and its text, marked for the cache, because every request
@@ -476,17 +577,10 @@ class VisionAPI:
             add(
                 f"This is stage 2. Read the table at {view.to_pixels(table.bbox)} of the page "
                 f"image, with the caption {table.caption!r}. The table, enlarged:",
-                # Give the first copy a closer image than the second, so that the two differ.
-                render_table(page, table, job.turn, _TABLE_MARGINS[role != "a"]),
+                render_table(page, table, job.turn, _TABLE_MARGIN),
             )
         if job.rivals is not None:
-            first, second = job.rivals
-            add(
-                "Two answers to this request differ.\n\n"
-                f"Answer A:\n{first.raw_text}\n\nAnswer B:\n{second.raw_text}\n\n"
-                "Settle the difference: check each point on which they differ against the "
-                "images, and give the correct answer."
-            )
+            add(_settling_text(job, view))
         messages = [{"role": "user", "content": content}]
         for n, answer in enumerate(job.thread, 1):
             content = []
@@ -534,8 +628,7 @@ class VisionAPI:
             text = raw.get(build_custom_id(job.key, _role(role, job.turn)))
             if text is None or job.key not in views:
                 continue
-            parse = parse_page_response if job.table is None else parse_table_response
-            answer = parse(text, views[job.key])
+            answer = job.parse(text, views[job.key])
             if answer is not None:
                 answers[job.key, role] = answer
         return answers
@@ -578,8 +671,9 @@ class VisionAPI:
     def _settle(job: _Job) -> Generator[list[tuple[_Job, str]], dict[str, Answer], Answer | None]:
         """Yield the requests that settle one answer for a job, and return that answer.
 
-        Ask twice. If the two answers differ, show both to the model and take the answer
-        that it settles on. Then give the model another turn each time it asks to see other
+        Ask twice. If the two answers differ, show the model the points on which they differ,
+        and take the answer that keeps what the two agree on. Then give the model another
+        turn each time it asks to see other
         pages or an enlarged area, up to ``_MAX_EXTRA_TURNS`` turns.
 
         Returns
@@ -641,7 +735,7 @@ class VisionAPI:
             return
         located[spec.page_id] = answer.items
         tables = [item for item in answer.items if item.kind == "table"]
-        for position, table in enumerate(tables[:_MAX_TABLES]):
+        for position, table in enumerate(tables):
             job = _Job(f"{spec.page_id}__t{position}", spec, answered_turn, table)
             flows.append(self._read_table(job))
 
