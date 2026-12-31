@@ -22,10 +22,16 @@ _TABLE_MARGIN = 8.0
 # We render no finer than this because a page has no more detail to show.
 _MAX_DPI = 600
 
-PAGE_SYSTEM = """You read the figures and tables on one page of a document, in two stages.
+# Two answers agree on a box when its two areas differ by at most this share, and when
+# the boxes miss at most this share of the smaller one.
+_MAX_BOX_DIFFERENCE = 0.1
 
-You get an image of the page, and the text that the PDF file stores for the page. The stored \
-text can be missing, out of order or wrong. Where it differs from an image, follow the image.
+PAGE_SYSTEM = """You read the figures and tables of a document, one page at a time. The work has \
+two stages, and each request says which stage it is.
+
+Every request starts with an image of the page and the text that the PDF file stores for the \
+page. The stored text can be missing, out of order or wrong. Where it differs from an image, \
+follow the image.
 
 Stage 1: locate.
 
@@ -46,20 +52,13 @@ Give each box as [x1, y1, x2, y2] in pixels of the page image.
 
 Stage 2: read.
 
-You get each table of your answer again, enlarged. For a table that could be a later part of \
-a table on the previous page, you also get that page.
+The request names one table of the page and shows it enlarged. If the table could be a later \
+part of a table on the previous page, the request shows that page too. Give:
+- rows: a copy of the table, cell for cell, read from the enlarged image.
+- notes: the notes printed under the table, or "".
+- continued: true if it is a later part of a table that began on an earlier page.
 
-Look at the page once more and correct your first answer. Add any figure or table that it \
-lacks, and settle whether each table is a continued part. For a continued part, give the \
-caption and number of the table it continues if you can see them.
-
-Then give for each table:
-- rows: a copy of the table, cell for cell, read from its enlarged image.
-- notes: the notes printed under it, or "".
-For a figure, give [] and "". For a table that you have not yet seen enlarged, give [] and "" \
-too. You get it enlarged in another turn.
-
-Copy a table as a grid. Give one list for each printed row, from the top, with the heading \
+Copy the table as a grid. Give one list for each printed row, from the top, with the heading \
 rows first. In each list give one string for each column, from the left, so that the cells of \
 a printed column have the same position in every row. Copy the text of each cell as printed. \
 Use "" for an empty cell. For a cell that spans several columns or rows, put its text in its \
@@ -67,30 +66,24 @@ first position and "" in the others. Write in LaTeX what plain text cannot show,
 superscripts and fractions. Leave out no text of the table: all of it goes in a cell or in the \
 notes. Do not add, move, merge, split or relabel anything.
 
-In either stage you can ask to see more. You then get another turn with what you asked for:
+Settling a difference.
+
+Each stage is done twice. If the two answers differ, a request shows you both. Look at the \
+images again, check each difference against them, and give the correct answer. Either answer \
+can be wrong, and both can be.
+
+Asking for more.
+
+In any answer you can ask to see more. You then get another turn with what you asked for:
 - pages: the numbers of other pages of the document, for example to see where a table began \
 or where it goes on.
 - zooms: areas of this page to see enlarged, for example part of a large table whose small \
-marks you cannot read with certainty. Give each area's box and its turn, the clockwise degrees \
-by which to turn the area so that its text is upright.
+marks you cannot read with certainty. Give each area's box in pixels of the page image, and \
+its turn, the clockwise degrees by which to turn the area so that its text is upright.
 Return [] for both if you need nothing more."""
 
 _BOX_SCHEMA = {"type": "array", "items": {"type": "integer"}}
-_LOCATED_PROPERTIES = {
-    "kind": {"type": "string", "enum": ["figure", "table"]},
-    "box": _BOX_SCHEMA,
-    "caption": {"type": "string"},
-    "caption_box": _BOX_SCHEMA,
-    "number": {"type": "string"},
-    "continued": {"type": "boolean"},
-}
-_READ_PROPERTIES = {
-    **_LOCATED_PROPERTIES,
-    "rows": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
-    "notes": {"type": "string"},
-}
 _TURN_SCHEMA = {"type": "integer", "enum": [0, 90, 180, 270]}
-_ZOOM_PROPERTIES = {"box": _BOX_SCHEMA, "turn": _TURN_SCHEMA}
 
 
 def _object(properties: dict) -> dict:
@@ -105,16 +98,26 @@ def _object(properties: dict) -> dict:
 
 _REQUEST_PROPERTIES = {
     "pages": {"type": "array", "items": {"type": "integer"}},
-    "zooms": {"type": "array", "items": _object(_ZOOM_PROPERTIES)},
+    "zooms": {"type": "array", "items": _object({"box": _BOX_SCHEMA, "turn": _TURN_SCHEMA})},
 }
-# Keep the items before the requests, so that the model reads the page before it asks for more.
+_ITEM_SCHEMA = _object({
+    "kind": {"type": "string", "enum": ["figure", "table"]},
+    "box": _BOX_SCHEMA,
+    "caption": {"type": "string"},
+    "caption_box": _BOX_SCHEMA,
+    "number": {"type": "string"},
+    "continued": {"type": "boolean"},
+})
+# Keep the requests last, so that the model reads the images before it asks for more.
 LOCATE_SCHEMA = _object({
     "turn": _TURN_SCHEMA,
-    "items": {"type": "array", "items": _object(_LOCATED_PROPERTIES)},
+    "items": {"type": "array", "items": _ITEM_SCHEMA},
     **_REQUEST_PROPERTIES,
 })
 READ_SCHEMA = _object({
-    "items": {"type": "array", "items": _object(_READ_PROPERTIES)},
+    "rows": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
+    "notes": {"type": "string"},
+    "continued": {"type": "boolean"},
     **_REQUEST_PROPERTIES,
 })
 
@@ -159,6 +162,13 @@ class PageView:
         turned = pymupdf.Rect([v * self.points_per_pixel for v in box]) + (*corner, *corner)
         return tuple(turned * ~turn)
 
+    def to_pixels(self, bbox: tuple[float, float, float, float]) -> list[int]:
+        """Convert a box in page coordinates to pixels of the image."""
+        turn = pymupdf.Matrix(self.turn)
+        corner = (pymupdf.Rect(self.rect) * turn).tl
+        turned = (pymupdf.Rect(bbox) * turn).normalize() - (*corner, *corner)
+        return [round(v / self.points_per_pixel) for v in turned]
+
 
 @dataclass
 class Zoom:
@@ -170,12 +180,10 @@ class Zoom:
 
 
 @dataclass
-class PageAnswer:
-    """Figures and tables on a page, with any request to see more."""
+class Answer:
+    """Answer of the model, with any request to see more."""
 
-    items: list[PageItem]
     raw_text: str = ""  # Answer as the model gave it
-    turn: int = 0  # Clockwise degrees by which the model wants the page image turned
     pages: list[int] = field(default_factory=list)  # Other pages that the model asked to see
     zooms: list[Zoom] = field(default_factory=list)
 
@@ -184,13 +192,65 @@ class PageAnswer:
         """Return True if the model asked for more images."""
         return bool(self.pages or self.zooms)
 
-    @property
-    def unread_tables(self) -> list[PageItem]:
-        """Return the tables of the answer that have no cells."""
-        return [
-            item for item in self.items
-            if item.kind == "table" and not any(cell for row in item.rows for cell in row)
-        ]
+
+@dataclass
+class PageAnswer(Answer):
+    """Figures and tables that the model located on a page."""
+
+    items: list[PageItem] = field(default_factory=list)
+    turn: int = 0  # Clockwise degrees by which the model wants the page image turned
+
+    def agrees_with(self, other: PageAnswer) -> bool:
+        """Return True if two answers locate the same figures and tables.
+
+        Compare the turn, the number of items, and for each pair of items the kind, the
+        caption without its spaces, the number, the continued mark and the box.
+        """
+        if self.turn != other.turn or len(self.items) != len(other.items):
+            return False
+        left = list(other.items)
+        for item in self.items:
+            match = next((o for o in left if _is_same_item(item, o)), None)
+            if match is None:
+                return False
+            left.remove(match)
+        return True
+
+
+@dataclass
+class TableAnswer(Answer):
+    """Cells that the model copied from one table."""
+
+    rows: list[list[str]] = field(default_factory=list)
+    notes: str = ""
+    continued: bool = False
+
+    def agrees_with(self, other: TableAnswer) -> bool:
+        """Return True if two answers have the same cells, notes and continued mark, spaces aside."""
+        def squeeze(text: str) -> str:
+            return "".join(text.split())
+
+        mine = [[squeeze(cell) for cell in row] for row in self.rows]
+        theirs = [[squeeze(cell) for cell in row] for row in other.rows]
+        return (
+            mine == theirs
+            and squeeze(self.notes) == squeeze(other.notes)
+            and self.continued == other.continued
+        )
+
+
+def _is_same_item(a: PageItem, b: PageItem) -> bool:
+    """Return True if two answers describe one figure or table in the same way."""
+    if (a.kind, a.number, a.continued) != (b.kind, b.number, b.continued):
+        return False
+    if "".join(a.caption.split()) != "".join(b.caption.split()):
+        return False
+    first, second = pymupdf.Rect(a.bbox), pymupdf.Rect(b.bbox)
+    small, large = sorted((abs(first), abs(second)))
+    return (
+        large - small <= _MAX_BOX_DIFFERENCE * large
+        and abs(first & second) >= (1 - _MAX_BOX_DIFFERENCE) * small
+    )
 
 
 def load_page(doc: pymupdf.Document, page_num: int) -> pymupdf.Page:
@@ -270,13 +330,25 @@ def render_table(page: pymupdf.Page, table: PageItem, turn: int) -> pymupdf.Pixm
     return _render(page, (rect + margin) & page.rect, turn)[0]
 
 
+def _parse_requests(answer: dict, view: PageView) -> dict:
+    """Return the pages and zooms that an answer asks for, as fields of ``Answer``."""
+    zooms = [
+        Zoom(view.to_page(zoom["box"]), (view.turn + int(zoom["turn"])) % 360, zoom["box"])
+        for zoom in answer["zooms"]
+    ]
+    return {
+        "pages": [int(page_num) for page_num in answer["pages"]],
+        "zooms": [zoom for zoom in zooms if zoom.bbox is not None],
+    }
+
+
 def parse_page_response(raw_text: str, view: PageView) -> PageAnswer | None:
-    """Convert the model's answer for a page to figures, tables and requests.
+    """Convert the model's answer for the first stage to figures, tables and requests.
 
     Parameters
     ----------
     raw_text : str
-        Answer that follows ``LOCATE_SCHEMA`` or ``READ_SCHEMA``.
+        Answer that follows ``LOCATE_SCHEMA``.
     view : PageView
         View returned by ``render_page`` for the image that the model saw.
 
@@ -295,24 +367,44 @@ def parse_page_response(raw_text: str, view: PageView) -> PageAnswer | None:
                 caption_bbox=view.to_page(item["caption_box"]),
                 number=item["number"].strip(),
                 continued=item["continued"] and item["kind"] == "table",
-                rows=[[" ".join(cell.split()) for cell in row] for row in item.get("rows", [])],
-                notes=" ".join(item.get("notes", "").split()),
             )
             for item in answer["items"]
         ]
-        zooms = [
-            Zoom(view.to_page(zoom["box"]), (view.turn + int(zoom["turn"])) % 360, zoom["box"])
-            for zoom in answer["zooms"]
-        ]
-        pages = [int(page_num) for page_num in answer["pages"]]
-        turn = int(answer.get("turn", 0))
+        return PageAnswer(
+            raw_text=raw_text,
+            items=[item for item in items if item.bbox is not None],
+            turn=int(answer["turn"]),
+            **_parse_requests(answer, view),
+        )
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         logger.warning("Could not parse a page response: %s", exc)
         return None
-    return PageAnswer(
-        items=[item for item in items if item.bbox is not None],
-        raw_text=raw_text,
-        turn=turn,
-        pages=pages,
-        zooms=[zoom for zoom in zooms if zoom.bbox is not None],
-    )
+
+
+def parse_table_response(raw_text: str, view: PageView) -> TableAnswer | None:
+    """Convert the model's answer for the second stage to the cells of a table.
+
+    Parameters
+    ----------
+    raw_text : str
+        Answer that follows ``READ_SCHEMA``.
+    view : PageView
+        View returned by ``render_page`` for the page image that the model saw.
+
+    Returns
+    -------
+    TableAnswer or None
+        Answer, or None if you cannot use it.
+    """
+    try:
+        answer = json.loads(raw_text)
+        return TableAnswer(
+            raw_text=raw_text,
+            rows=[[" ".join(cell.split()) for cell in row] for row in answer["rows"]],
+            notes=" ".join(answer["notes"].split()),
+            continued=bool(answer["continued"]),
+            **_parse_requests(answer, view),
+        )
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        logger.warning("Could not parse a table response: %s", exc)
+        return None

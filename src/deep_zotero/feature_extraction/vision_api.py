@@ -9,7 +9,7 @@ import logging
 import re
 import time
 from collections.abc import Iterable, Iterator
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -20,12 +20,15 @@ from .page_vision import (
     LOCATE_SCHEMA,
     PAGE_SYSTEM,
     READ_SCHEMA,
+    Answer,
     PageAnswer,
     PageItem,
     PageSpec,
     PageView,
+    TableAnswer,
     load_page,
     parse_page_response,
+    parse_table_response,
     render_page,
     render_table,
     render_zoom,
@@ -75,15 +78,14 @@ _BATCH_PRICE_FACTOR = 0.5
 # Leave room for thinking because Anthropic counts it towards this limit.
 _MAX_TOKENS = 64000
 
-# We give the model at most this many turns for a page. It locates in the first and reads in the rest.
-_MAX_TURNS = 4
-
-# We send at most this many other pages and zoomed areas in a turn, to limit its cost.
 # We turn a page again at most this many times, when the model still reports it as sideways.
 _MAX_PAGE_TURNS = 3
 
-# We take a table to be one that the model saw before when their boxes share this much area.
-_MIN_SAME_TABLE_OVERLAP = 0.5
+# We give the model at most this many turns after its first answer, when it asks to see more.
+_MAX_EXTRA_TURNS = 2
+
+# Anthropic keeps a cached part of a request for five minutes, which covers the requests of one batch.
+_CACHED = {"type": "ephemeral"}
 
 _MAX_EXTRA_PAGES = 4
 _MAX_ZOOMS = 8
@@ -134,33 +136,21 @@ def build_custom_id(table_id: str, role: str) -> str:
     return safe
 
 
-def _role(turn: int, page_turn: int) -> str:
-    """Return the role of a page request, for its ID and for the cost log."""
-    return f"turn{turn}" + (f"r{page_turn}" if page_turn else "")
+def _role(role: str, page_turn: int) -> str:
+    """Return the role of a request with the turn of its page image, for its ID and the cost log."""
+    return role + (f"r{page_turn}" if page_turn else "")
 
 
-def _is_same_table(a: PageItem, b: PageItem) -> bool:
-    """Return True if two tables of a page have nearly the same box."""
-    first, second = pymupdf.Rect(a.bbox), pymupdf.Rect(b.bbox)
-    shared = abs(first & second)
-    return shared >= _MIN_SAME_TABLE_OVERLAP * (abs(first) + abs(second) - shared)
+@dataclass
+class _Job:
+    """Question for the model: a page on which to locate, or a table to read."""
 
-
-def _drop_cells_not_read_enlarged(answer: PageAnswer, earlier: PageAnswer) -> None:
-    """Empty, in place, each table that the model copied without an enlarged image.
-
-    Parameters
-    ----------
-    answer : PageAnswer
-        New answer for a page.
-    earlier : PageAnswer
-        Answer before it. The model saw its tables without cells enlarged, and its tables
-        with cells in an earlier turn.
-    """
-    seen = [item for item in earlier.items if item.kind == "table"]
-    for item in answer.items:
-        if item.kind == "table" and not any(_is_same_table(item, other) for other in seen):
-            item.rows, item.notes = [], ""
+    key: str  # Start of the IDs of its requests
+    spec: PageSpec
+    turn: int = 0  # Clockwise degrees by which to turn the page image
+    table: PageItem | None = None  # Table to read, or None to locate on the page
+    rivals: tuple[Answer, Answer] | None = None  # Two answers that differ, for the model to settle
+    thread: list[Answer] = field(default_factory=list)  # Answers that asked to see more, in order
 
 
 def _append_cost_entries(path: Path, new_entries: list[CostEntry]) -> None:
@@ -387,26 +377,18 @@ class VisionAPI:
     # Reading figures and tables
     # ------------------------------------------------------------------
 
-    def _build_page_requests(
-        self,
-        specs: list[PageSpec],
-        views: dict[str, PageView],
-        earlier: dict[str, list[PageAnswer]],
-        turns: dict[str, int],
+    def _build_requests(
+        self, asks: list[tuple[_Job, str]], views: dict[str, PageView],
     ) -> Iterator[dict]:
-        """Yield the batch request for each page.
+        """Yield the batch request for each job and role.
 
         Parameters
         ----------
-        specs : list of PageSpec
-            Pages to send, with the pages of a document together.
+        asks : list of tuple
+            Jobs with the role of each request. Put the roles of a job next to each other, and
+            the jobs of a document together, so that you render each page once.
         views : dict of str to PageView
-            Dictionary to which to add the view of each page's image, by page ID.
-        earlier : dict of str to list of PageAnswer
-            Earlier answers for each page, by page ID. Each one is sent back with the
-            images that the model asked for in it.
-        turns : dict of str to int
-            Clockwise degrees by which to turn the image of a page, by page ID.
+            Dictionary to which to add the view of each job's page image, by job key.
 
         Yields
         ------
@@ -414,162 +396,191 @@ class VisionAPI:
             Batch request.
         """
         doc = None
+        built: tuple[_Job, dict] | None = None
         try:
-            for spec in specs:
-                if doc is None or doc.name != str(spec.pdf_path):
-                    if doc is not None:
-                        doc.close()
-                    doc = pymupdf.open(str(spec.pdf_path))
-                answers = earlier.get(spec.page_id, [])
-                try:
-                    page = load_page(doc, spec.page_num)
-                    image, view = render_page(page, turns.get(spec.page_id, 0))
-                    text = page.get_text("text").strip()
-                    content = [
-                        # Refuse a resized image because its coordinates would not match.
-                        {**_image_block(image), "transformations": {"oversized_image": "error"}},
-                        {
-                            "type": "text",
-                            "text": (
-                                f"This is page {spec.page_num} of {len(doc)}. "
-                                f"The page image is {image.width} x {image.height} pixels.\n\n"
-                                + (f"Stored text of the page:\n\n{text}" if text
-                                   else "The PDF file stores no text for this page.")
-                            ),
-                        },
-                    ]
-                    messages = [{"role": "user", "content": content}]
-                    for turn, answer in enumerate(answers, 2):
-                        messages += [
-                            {"role": "assistant", "content": answer.raw_text},
-                            {"role": "user", "content": self._build_extra_images(
-                                doc, spec, answer, view.turn,
-                                is_first=turn == 2, is_last=turn == _MAX_TURNS,
-                            )},
-                        ]
-                except Exception as exc:
-                    logger.warning("Could not render page %d of %s: %s", spec.page_num, doc.name, exc)
-                    continue
-                views[spec.page_id] = view
-                yield {
-                    "custom_id": build_custom_id(spec.page_id, _role(len(answers) + 1, view.turn)),
-                    "params": {
+            for job, role in asks:
+                if built is None or built[0] is not job:
+                    if doc is None or doc.name != str(job.spec.pdf_path):
+                        if doc is not None:
+                            doc.close()
+                        doc = pymupdf.open(str(job.spec.pdf_path))
+                    try:
+                        messages, views[job.key] = self._build_messages(doc, job)
+                    except Exception as exc:
+                        logger.warning(
+                            "Could not render page %d of %s: %s", job.spec.page_num, doc.name, exc,
+                        )
+                        built = None
+                        continue
+                    schema = LOCATE_SCHEMA if job.table is None else READ_SCHEMA
+                    built = job, {
                         "model": self._model,
                         "max_tokens": _MAX_TOKENS,
-                        # Cache the instructions because every request of a batch starts with them.
-                        "system": [{
-                            "type": "text", "text": PAGE_SYSTEM, "cache_control": {"type": "ephemeral"},
-                        }],
-                        "output_config": {"format": {
-                            "type": "json_schema", "schema": READ_SCHEMA if answers else LOCATE_SCHEMA,
-                        }},
+                        # Cache the instructions because every request starts with them.
+                        "system": [{"type": "text", "text": PAGE_SYSTEM, "cache_control": _CACHED}],
+                        "output_config": {"format": {"type": "json_schema", "schema": schema}},
                         "messages": messages,
-                    },
-                }
+                    }
+                yield {"custom_id": build_custom_id(job.key, _role(role, job.turn)), "params": built[1]}
         finally:
             if doc is not None:
                 doc.close()
 
-    @staticmethod
-    def _build_extra_images(
-        doc: pymupdf.Document,
-        spec: PageSpec,
-        answer: PageAnswer,
-        page_turn: int,
-        is_first: bool,
-        is_last: bool,
-    ) -> list[dict]:
-        """Return the images to send after an answer, each after a line of description.
+    def _build_messages(self, doc: pymupdf.Document, job: _Job) -> tuple[list[dict], PageView]:
+        """Return the messages of a job's request, and the view of its page image.
+
+        Every request for a page starts with the same image and text, and we cache them, so
+        that the second answer, the request that settles a difference, the requests for the
+        page's tables and every later turn read them from the cache.
+        """
+        spec = job.spec
+        page = load_page(doc, spec.page_num)
+        image, view = render_page(page, job.turn)
+        stored = page.get_text("text").strip()
+        content: list[dict] = [
+            # Refuse a resized image because its coordinates would not match.
+            {**_image_block(image), "transformations": {"oversized_image": "error"}},
+            {
+                "type": "text",
+                "text": (
+                    f"This is page {spec.page_num} of {len(doc)}. "
+                    f"The page image is {image.width} x {image.height} pixels.\n\n"
+                    + (f"Stored text of the page:\n\n{stored}" if stored
+                       else "The PDF file stores no text for this page.")
+                ),
+                "cache_control": _CACHED,
+            },
+        ]
+
+        def add(text: str, image: pymupdf.Pixmap | None = None) -> None:
+            content.append({"type": "text", "text": text})
+            if image is not None:
+                content.append(_image_block(image))
+
+        table = job.table
+        if table is None:
+            add("This is stage 1. Locate the figures and tables of this page.")
+        else:
+            # Show the previous page so that the model can tell whether the table continues one there.
+            if spec.page_num > 1 and (not table.caption or table.continued):
+                add(
+                    f"Page {spec.page_num - 1}, the previous page:",
+                    render_page(load_page(doc, spec.page_num - 1), job.turn)[0],
+                )
+            add(
+                f"This is stage 2. Read the table at {view.to_pixels(table.bbox)} of the page "
+                f"image, with the caption {table.caption!r}. The table, enlarged:",
+                render_table(page, table, job.turn),
+            )
+        if job.rivals is not None:
+            first, second = job.rivals
+            add(
+                "Two answers to this request differ.\n\n"
+                f"Answer A:\n{first.raw_text}\n\nAnswer B:\n{second.raw_text}\n\n"
+                "Settle the difference: check each point on which they differ against the "
+                "images, and give the correct answer."
+            )
+        messages = [{"role": "user", "content": content}]
+        for n, answer in enumerate(job.thread, 1):
+            content = []
+            others = [
+                number for number in dict.fromkeys(answer.pages)
+                if 1 <= number <= len(doc) and number != spec.page_num
+            ]
+            for number in others[:_MAX_EXTRA_PAGES]:
+                add(f"Page {number}:", render_page(load_page(doc, number), job.turn)[0])
+            for zoom in answer.zooms[:_MAX_ZOOMS]:
+                add(f"The area {zoom.pixel_box} of the page image, enlarged:", render_zoom(page, zoom))
+            add(
+                "These are the images you asked for. Give your whole answer again, corrected "
+                "where you need to."
+                + (" This is your last turn, so ask for nothing more." if n == _MAX_EXTRA_TURNS else "")
+            )
+            messages += [
+                {"role": "assistant", "content": answer.raw_text},
+                {"role": "user", "content": content},
+            ]
+        # Cache the whole request because the other answer and any later turn repeat it.
+        messages[-1]["content"][-1]["cache_control"] = _CACHED
+        return messages, view
+
+    def _ask(self, jobs: list[_Job], roles: tuple[str, ...]) -> dict[str, dict[str, Answer]]:
+        """Return the usable answers for some jobs, by job key and role.
+
+        Send each job once for each role, and send a request without a usable answer once more.
+        """
+        answers: dict[str, dict[str, Answer]] = {job.key: {} for job in jobs}
+        for _attempt in range(2):
+            asks = [(job, role) for job in jobs for role in roles if role not in answers[job.key]]
+            if not asks:
+                break
+            views: dict[str, PageView] = {}
+            raw = self._submit_and_poll(self._build_requests(asks, views))
+            for job, role in asks:
+                text = raw.get(build_custom_id(job.key, _role(role, job.turn)))
+                if text is None or job.key not in views:
+                    continue
+                parse = parse_page_response if job.table is None else parse_table_response
+                answer = parse(text, views[job.key])
+                if answer is not None:
+                    answers[job.key][role] = answer
+        return answers
+
+    def _settle(self, jobs: list[_Job]) -> dict[str, Answer]:
+        """Return one answer for each job that the model answered, by job key.
+
+        Ask twice for every job. Where the two answers differ, show both to the model and
+        take the answer that it settles on. Then give the model another turn each time it
+        asks to see other pages or an enlarged area, up to ``_MAX_EXTRA_TURNS`` turns.
 
         Parameters
         ----------
-        doc : pymupdf.Document
-            Open document.
-        spec : PageSpec
-            Page that the answer is for.
-        answer : PageAnswer
-            Answer with the tables and the requests of the model.
-        page_turn : int
-            Clockwise degrees by which the page image is turned.
-        is_first : bool
-            True if the answer is the one that locates the figures and tables.
-        is_last : bool
-            True if the model gets no turn after the next one.
+        jobs : list of _Job
+            Jobs of one stage, with the jobs of a document together.
 
         Returns
         -------
-        list of dict
-            Content for a user message.
+        dict of str to Answer
+            Settled answers. A job without any usable answer is left out.
         """
-        content: list[dict] = []
+        settled: dict[str, Answer] = {}
+        differing: list[_Job] = []
+        for job, answers in zip(jobs, self._ask(jobs, ("a", "b")).values(), strict=True):
+            first, second = answers.get("a"), answers.get("b")
+            if first is not None and second is not None and not first.agrees_with(second):
+                job.rivals = (first, second)
+                differing.append(job)
+            elif first is not None or second is not None:
+                settled[job.key] = first or second
+        if differing:
+            logger.info("Vision: the two answers differ for %d of %d requests", len(differing), len(jobs))
+            for job, answers in zip(differing, self._ask(differing, ("settle",)).values(), strict=True):
+                if "settle" in answers:
+                    settled[job.key] = answers["settle"]
+                else:
+                    # Continue from the first answer because we have no settled one.
+                    settled[job.key], job.rivals = job.rivals[0], None
 
-        def add(text: str, image: pymupdf.Pixmap) -> None:
-            content.extend([{"type": "text", "text": text}, _image_block(image)])
-
-        tables = answer.unread_tables[:_MAX_TABLES]
-        # Show the previous page so that the model can tell whether a table continues one there.
-        if spec.page_num > 1 and any(not table.caption or table.continued for table in tables):
-            add(
-                f"Page {spec.page_num - 1}, the previous page:",
-                render_page(load_page(doc, spec.page_num - 1), page_turn)[0],
-            )
-        for table in tables:
-            add(
-                f"The table {table.caption[:60]!r} of your answer, enlarged:",
-                render_table(load_page(doc, spec.page_num), table, page_turn),
-            )
-
-        others = [n for n in dict.fromkeys(answer.pages) if 1 <= n <= len(doc) and n != spec.page_num]
-        for page_num in others[:_MAX_EXTRA_PAGES]:
-            add(f"Page {page_num}:", render_page(load_page(doc, page_num))[0])
-        for zoom in answer.zooms[:_MAX_ZOOMS]:
-            add(
-                f"The area {zoom.pixel_box} of the page image, enlarged:",
-                render_zoom(load_page(doc, spec.page_num), zoom),
-            )
-        content.append({
-            "type": "text",
-            "text": (
-                ("This is stage 2. Look at the page once more and correct your first answer. "
-                 if is_first else "")
-                + ("Copy the cells of each table above from its enlarged image. " if tables else "")
-                + f"Return your whole answer for page {spec.page_num}, with its boxes in pixels "
-                "of the first page image."
-                + (" This is your last turn, so ask for nothing more." if is_last else "")
-            ),
-        })
-        return content
-
-    def _ask_about_pages(
-        self, specs: list[PageSpec], earlier: dict[str, list[PageAnswer]], turns: dict[str, int],
-    ) -> dict[str, PageAnswer]:
-        """Return the usable answers for some pages, by page ID, with one retry for a failed page."""
-        usable: dict[str, PageAnswer] = {}
-        for _attempt in range(2):
-            missing = [spec for spec in specs if spec.page_id not in usable]
-            if not missing:
+        for n in range(1, _MAX_EXTRA_TURNS + 1):
+            asking = [job for job in jobs if job.key in settled and settled[job.key].needs_more]
+            if not asking:
                 break
-            views: dict[str, PageView] = {}
-            raw = self._submit_and_poll(self._build_page_requests(missing, views, earlier, turns))
-            for spec in missing:
-                if spec.page_id not in views:
-                    continue
-                view = views[spec.page_id]
-                role = _role(len(earlier.get(spec.page_id, [])) + 1, view.turn)
-                text = raw.get(build_custom_id(spec.page_id, role))
-                answer = parse_page_response(text, view) if text is not None else None
-                if answer is not None:
-                    usable[spec.page_id] = answer
-        return usable
+            logger.info("Vision: the model asked to see more for %d requests", len(asking))
+            for job in asking:
+                job.thread.append(settled[job.key])
+            role = f"more{n}"
+            for job, answers in zip(asking, self._ask(asking, (role,)).values(), strict=True):
+                # Keep the answer before the request, without the request, if this turn fails.
+                settled[job.key] = answers.get(role) or replace(settled[job.key], pages=[], zooms=[])
+        return settled
 
     def read_pages_batch(self, specs: list[PageSpec]) -> list[list[PageItem] | None]:
-        """Read the figures and tables on pages.
+        """Read the figures and tables on pages, in two stages.
 
-        Locate the figures and tables in the first turn, and ask again, with the page
-        turned, each time the model reports a page as sideways. In the second turn the
-        model looks at every page again and copies the cells of each table from an enlarged
-        image. Give the model another turn while a table has no cells, or each time it asks
-        to see other pages or an enlarged area, up to ``_MAX_TURNS`` turns.
+        In the first stage, locate the figures and tables of every page. Locate them again,
+        with the page turned, each time the model reports a page as sideways. In the second
+        stage, copy the cells of each table from an enlarged image of it. Ask twice for every
+        page and every table, and let the model settle each difference between the two answers.
 
         Parameters
         ----------
@@ -580,43 +591,40 @@ class VisionAPI:
         -------
         list of (list of PageItem or None)
             Figures and tables on each page, in the order of ``specs``, or None for a page
-            without a usable answer.
+            without a usable answer. A table that the model could not read has no rows.
         """
-        new = self._ask_about_pages(specs, {}, {})
-        turns: dict[str, int] = {}
+        jobs = {spec.page_id: _Job(spec.page_id, spec) for spec in specs}
+        located: dict[str, PageAnswer] = self._settle(list(jobs.values()))
         for _attempt in range(_MAX_PAGE_TURNS):
             # The model gives the turn from the image it saw, so we add it to the turn of that image.
-            wanted = {
-                page_id: (turns.get(page_id, 0) + answer.turn) % 360
-                for page_id, answer in new.items() if answer.turn
-            }
-            sideways = [s for s in specs if s.page_id in wanted]
+            sideways = [
+                _Job(key, jobs[key].spec, (jobs[key].turn + answer.turn) % 360)
+                for key, answer in located.items() if answer.turn
+            ]
             if not sideways:
                 break
             logger.info("Vision: %d pages are sent again, turned", len(sideways))
-            turned = self._ask_about_pages(sideways, {}, {**turns, **wanted})
-            # Keep the last answer and its turn for a page that has no answer for the new turn.
-            for page_id, answer in turned.items():
-                turns[page_id] = wanted[page_id]
-            for spec in sideways:
-                new[spec.page_id] = turned.get(spec.page_id) or replace(new[spec.page_id], turn=0)
+            turned = self._settle(sideways)
+            for job in sideways:
+                if job.key in turned:
+                    jobs[job.key], located[job.key] = job, turned[job.key]
+                else:
+                    # Keep the last answer and its turn for a page that has no answer for the new turn.
+                    located[job.key] = replace(located[job.key], turn=0)
 
-        answers: dict[str, list[PageAnswer]] = {}
-        asking = specs
-        for turn in range(1, _MAX_TURNS + 1):
-            if turn > 1:
-                logger.info("Vision: %d pages get turn %d", len(asking), turn)
-                new = self._ask_about_pages(asking, answers, turns)
-            for page_id, answer in new.items():
-                if page_id in answers:
-                    _drop_cells_not_read_enlarged(answer, answers[page_id][-1])
-                answers.setdefault(page_id, []).append(answer)
-            # Keep the last answer of a page that has no new one.
-            asking = [
-                s for s in asking
-                if s.page_id in new
-                and (turn == 1 or new[s.page_id].needs_more or new[s.page_id].unread_tables)
-            ]
-            if not asking:
-                break
-        return [answers[s.page_id][-1].items if s.page_id in answers else None for s in specs]
+        table_jobs = [
+            _Job(f"{key}__t{position}", jobs[key].spec, jobs[key].turn, table)
+            for key, answer in located.items()
+            for position, table in enumerate(
+                [item for item in answer.items if item.kind == "table"][:_MAX_TABLES]
+            )
+        ]
+        logger.info("Vision: reading %d tables", len(table_jobs))
+        read: dict[str, TableAnswer] = self._settle(table_jobs)
+        for job in table_jobs:
+            if job.key in read:
+                answer = read[job.key]
+                job.table.rows, job.table.notes, job.table.continued = (
+                    answer.rows, answer.notes, answer.continued,
+                )
+        return [located[s.page_id].items if s.page_id in located else None for s in specs]
