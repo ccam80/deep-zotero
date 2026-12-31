@@ -22,8 +22,8 @@ _TABLE_MARGIN = 8.0
 # We render no finer than this because a page has no more detail to show.
 _MAX_DPI = 600
 
-# Two answers agree on a box when its two areas differ by at most this share, and when
-# the boxes miss at most this share of the smaller one.
+# We take two boxes to be the same when their areas differ by at most this share, and when
+# at most this share of the smaller box lies outside the other.
 _MAX_BOX_DIFFERENCE = 0.1
 
 PAGE_SYSTEM = """You read the figures and tables of a document, one page at a time. The work has \

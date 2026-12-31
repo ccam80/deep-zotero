@@ -429,9 +429,8 @@ class VisionAPI:
     def _build_messages(self, doc: pymupdf.Document, job: _Job) -> tuple[list[dict], PageView]:
         """Return the messages of a job's request, and the view of its page image.
 
-        Every request for a page starts with the same image and text, and we cache them, so
-        that the second answer, the request that settles a difference, the requests for the
-        page's tables and every later turn read them from the cache.
+        Start with the page image and its text, marked for the cache, because every request
+        about the page repeats them.
         """
         spec = job.spec
         page = load_page(doc, spec.page_num)
