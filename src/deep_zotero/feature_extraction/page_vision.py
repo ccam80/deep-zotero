@@ -16,6 +16,9 @@ _MAX_IMAGE_EDGE = 2576
 _MAX_IMAGE_TOKENS = 4784
 _IMAGE_PATCH = 28
 
+# We add this many points around a table because the model can place an edge on the content.
+_TABLE_MARGIN = 8.0
+
 # We render no finer than this because a page has no more detail to show.
 _MAX_DPI = 600
 
@@ -47,14 +50,16 @@ superscripts and fractions. Do not add, move, merge, split or relabel anything.
 
 Give each box as [x1, y1, x2, y2] in pixels of the page image.
 
-You can ask to see more before you settle your answer. You then get another turn with what \
-you asked for:
+After your first answer you get each table of the page again, enlarged. Check your copy of \
+its cells against that image, character by character, and answer again.
+
+You can also ask to see more before you settle your answer. You then get another turn with \
+what you asked for:
 - pages: the numbers of other pages of the document, for example to see where a table began \
 or where it goes on.
-- zooms: areas of this page to see enlarged. The page image is too coarse to show every small \
-mark, such as a minus sign, an accent, a decimal point or a subscript, so zoom in on whatever \
-you cannot read with certainty. Give each area's box and its turn, the clockwise degrees by \
-which to turn the area so that its text is upright.
+- zooms: areas of this page to see enlarged, for example part of a large table whose small \
+marks you cannot read with certainty. Give each area's box and its turn, the clockwise degrees \
+by which to turn the area so that its text is upright.
 Return [] for both if you need nothing more."""
 
 _BOX_SCHEMA = {"type": "array", "items": {"type": "integer"}}
@@ -156,6 +161,11 @@ class PageAnswer:
         """Return True if the model asked for more images."""
         return bool(self.pages or self.zooms)
 
+    @property
+    def tables(self) -> list[PageItem]:
+        """Return the tables of the answer."""
+        return [item for item in self.items if item.kind == "table"]
+
 
 def load_page(doc: pymupdf.Document, page_num: int) -> pymupdf.Page:
     """Return a page whose text coordinates match its image coordinates."""
@@ -223,6 +233,15 @@ def render_page(page: pymupdf.Page, turn: int = 0) -> tuple[pymupdf.Pixmap, Page
 def render_zoom(page: pymupdf.Page, zoom: Zoom) -> pymupdf.Pixmap:
     """Render the area of a page that the model asked to see enlarged."""
     return _render(page, pymupdf.Rect(zoom.bbox) & page.rect, zoom.turn)[0]
+
+
+def render_table(page: pymupdf.Page, table: PageItem, turn: int) -> pymupdf.Pixmap:
+    """Render a table with its caption and a margin, turned, as large as you can send it."""
+    rect = pymupdf.Rect(table.bbox)
+    if table.caption_bbox is not None:
+        rect |= pymupdf.Rect(table.caption_bbox)
+    margin = (-_TABLE_MARGIN, -_TABLE_MARGIN, _TABLE_MARGIN, _TABLE_MARGIN)
+    return _render(page, (rect + margin) & page.rect, turn)[0]
 
 
 def parse_page_response(raw_text: str, view: PageView) -> PageAnswer | None:

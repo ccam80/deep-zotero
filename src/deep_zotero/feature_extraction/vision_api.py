@@ -26,6 +26,7 @@ from .page_vision import (
     load_page,
     parse_page_response,
     render_page,
+    render_table,
     render_zoom,
 )
 
@@ -73,12 +74,13 @@ _BATCH_PRICE_FACTOR = 0.5
 # Leave room for thinking because Anthropic counts it towards this limit.
 _MAX_TOKENS = 64000
 
-# We give the model at most this many turns for a page.
+# We give the model at most this many turns for a page. It sees its tables enlarged in the second.
 _MAX_TURNS = 3
 
 # We send at most this many other pages and zoomed areas in a turn, to limit its cost.
 _MAX_EXTRA_PAGES = 4
 _MAX_ZOOMS = 8
+_MAX_TABLES = 12
 
 # The Batch API accepts at most this many requests in a batch.
 _MAX_BATCH_REQUESTS = 100_000
@@ -410,7 +412,8 @@ class VisionAPI:
                         messages += [
                             {"role": "assistant", "content": answer.raw_text},
                             {"role": "user", "content": self._build_extra_images(
-                                doc, spec, answer, is_last=turn == _MAX_TURNS,
+                                doc, spec, answer, view.turn,
+                                with_tables=turn == 2, is_last=turn == _MAX_TURNS,
                             )},
                         ]
                 except Exception as exc:
@@ -433,13 +436,46 @@ class VisionAPI:
 
     @staticmethod
     def _build_extra_images(
-        doc: pymupdf.Document, spec: PageSpec, answer: PageAnswer, is_last: bool,
+        doc: pymupdf.Document,
+        spec: PageSpec,
+        answer: PageAnswer,
+        page_turn: int,
+        with_tables: bool,
+        is_last: bool,
     ) -> list[dict]:
-        """Return the images that the model asked for, each after a line of description."""
+        """Return the images to send after an answer, each after a line of description.
+
+        Parameters
+        ----------
+        doc : pymupdf.Document
+            Open document.
+        spec : PageSpec
+            Page that the answer is for.
+        answer : PageAnswer
+            Answer with the tables and the requests of the model.
+        page_turn : int
+            Clockwise degrees by which the page image is turned.
+        with_tables : bool
+            True to include an enlarged image of each table in the answer.
+        is_last : bool
+            True if the model gets no turn after the next one.
+
+        Returns
+        -------
+        list of dict
+            Content for a user message.
+        """
         content: list[dict] = []
 
         def add(text: str, image: pymupdf.Pixmap) -> None:
             content.extend([{"type": "text", "text": text}, _image_block(image)])
+
+        tables = answer.tables[:_MAX_TABLES] if with_tables else []
+        for position, table in enumerate(tables, 1):
+            add(
+                f"Table {position} of your answer, enlarged:",
+                render_table(load_page(doc, spec.page_num), table, page_turn),
+            )
 
         others = [n for n in dict.fromkeys(answer.pages) if 1 <= n <= len(doc) and n != spec.page_num]
         for page_num in others[:_MAX_EXTRA_PAGES]:
@@ -452,9 +488,9 @@ class VisionAPI:
         content.append({
             "type": "text",
             "text": (
-                f"These are the images you asked for. Return your whole answer for page "
-                f"{spec.page_num} again, corrected where you need to, with its boxes in pixels "
-                "of the first page image."
+                ("Check every cell of each table against its enlarged image. " if tables else "")
+                + f"Return your whole answer for page {spec.page_num} again, corrected where you "
+                "need to, with its boxes in pixels of the first page image."
                 + (" This is your last turn, so ask for nothing more." if is_last else "")
             ),
         })
@@ -486,8 +522,9 @@ class VisionAPI:
         """Read the figures and tables on pages.
 
         Ask again, with the page turned, for each page that the model reports as sideways.
-        Then give the model another turn for each page on which it asks to see other pages
-        or an enlarged area, up to ``_MAX_TURNS`` turns.
+        Then send each page that has a table again with every table enlarged, so that the
+        model checks the cells. Give the model another turn each time it asks to see other
+        pages or an enlarged area, up to ``_MAX_TURNS`` turns.
 
         Parameters
         ----------
@@ -514,12 +551,16 @@ class VisionAPI:
         asking = specs
         for turn in range(1, _MAX_TURNS + 1):
             if turn > 1:
-                logger.info("Vision: %d pages asked to see more (turn %d)", len(asking), turn)
+                logger.info("Vision: %d pages get turn %d", len(asking), turn)
                 new = self._ask_about_pages(asking, answers, turns)
             for page_id, answer in new.items():
                 answers.setdefault(page_id, []).append(answer)
             # Keep the last answer of a page that has no new one.
-            asking = [s for s in asking if s.page_id in new and new[s.page_id].needs_more]
+            asking = [
+                s for s in asking
+                if s.page_id in new
+                and (new[s.page_id].needs_more or (turn == 1 and new[s.page_id].tables))
+            ]
             if not asking:
                 break
         return [answers[s.page_id][-1].items if s.page_id in answers else None for s in specs]

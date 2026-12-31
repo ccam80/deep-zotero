@@ -261,6 +261,51 @@ class TestReadPages:
 
         assert later_rounds == []
 
+    def test_each_table_is_sent_enlarged_for_a_second_answer(self, tmp_path):
+        path = tmp_path / "tables.pdf"
+        wide, tall = pymupdf.Rect(100, 100, 500, 200), pymupdf.Rect(100, 400, 200, 700)
+        with pymupdf.open() as doc:
+            page = doc.new_page(width=600, height=800)
+            for rect in (wide, tall):
+                page.draw_rect(rect, color=None, fill=(0, 0, 0))
+            doc.save(str(path))
+        api = _make_api()
+        rounds = []
+
+        def item(rect, rows):
+            box = [round(v * self._scale) for v in rect]
+            return {"kind": "table", "box": box, "caption": "", "caption_box": [], "number": "",
+                    "continued": False, "rows": rows, "notes": ""}
+
+        def submit(requests):
+            [request] = requests
+            rounds.append(request)
+            first = self._image(request["params"]["messages"][0]["content"][0])
+            self._scale = first.width / 600
+            rows = [["draft"]] if len(rounds) == 1 else [["checked"]]
+            answer = {"turn": 0, "items": [item(wide, rows), item(tall, rows)], "pages": [], "zooms": []}
+            return {request["custom_id"]: json.dumps(answer)}
+
+        with patch.object(api, "_submit_and_poll", submit):
+            [tables] = api.read_pages_batch([PageSpec("doc__page1", path, 1)])
+
+        assert len(rounds) == 2
+        assert [t.rows for t in tables] == [[["checked"]]] * 2
+        extra = rounds[1]["params"]["messages"][2]["content"]
+        assert [c["type"] for c in extra] == ["text", "image", "text", "image", "text"]
+        first, second = self._image(extra[1]), self._image(extra[3])
+        assert first.width > first.height and second.height > second.width
+        # Expect each crop to be mostly its dark table, at a higher resolution than the page.
+        assert first.width > wide.width * self._scale
+        assert first.pixel(first.width // 2, first.height // 2)[0] < 128
+
+    def test_first_copy_of_a_table_is_kept_if_the_second_answer_fails(self, specs):
+        rows = [["Group", "Mean"]]
+        [[table]], later_rounds = self._ask(specs[:1], self._answer(rows=rows), None)
+
+        assert later_rounds
+        assert table.rows == rows
+
     def test_other_pages_are_sent_when_asked_for(self, specs):
         first = self._answer(pages=[1, 2, 3, 9])
         read, [requests] = self._ask(specs[1:2], first, self._answer(caption="Fig. 1. Better"))
