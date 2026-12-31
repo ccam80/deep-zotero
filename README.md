@@ -60,7 +60,7 @@ A config file takes precedence over the environment wherever both supply a setti
 Get a key at [aistudio.google.com/app/apikey](https://aistudio.google.com/app/apikey). Set it as `gemini_api_key` in config or `GEMINI_API_KEY` env var. If you don't want to use Gemini, set `"embedding_provider": "local"` to use ChromaDB's built-in all-MiniLM-L6-v2 model (no API key needed, lower quality).
 
 **Anthropic (required for figures and tables):**
-Get a key at [console.anthropic.com](https://console.anthropic.com/). Set it as `anthropic_api_key` in config or `ANTHROPIC_API_KEY` env var. Without this key, text is still indexed but **no figures or tables are extracted**. The indexer uses the Anthropic Batch API with Claude Haiku 5.5. Expect to pay about $1 per 1,000 pages, and about $1.80 per 1,000 pages that have tables.
+Get a key at [console.anthropic.com](https://console.anthropic.com/). Set it as `anthropic_api_key` in config or `ANTHROPIC_API_KEY` env var. Without this key, text is still indexed but **no figures or tables are extracted**. The indexer uses the Anthropic Batch API with Claude Haiku 5.5. Expect to pay about $0.80 per 1,000 pages, and more for documents with many tables.
 
 To index text only:
 
