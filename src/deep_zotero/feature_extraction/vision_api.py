@@ -504,7 +504,7 @@ class VisionAPI:
             content.extend([{"type": "text", "text": text}, _image_block(image)])
 
         tables = answer.unread_tables[:_MAX_TABLES]
-        # A table without a caption, or one marked as continued, could continue the previous page.
+        # Show the previous page so that the model can tell whether a table continues one there.
         if spec.page_num > 1 and any(not table.caption or table.continued for table in tables):
             add(
                 f"Page {spec.page_num - 1}, the previous page:",

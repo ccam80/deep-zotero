@@ -190,8 +190,8 @@ def _extra(request: dict) -> list[dict]:
 def _ask(specs, *answers):
     """Return the items read, and the requests of each round after the first.
 
-    Pass one answer for each round, or None for a round without answers. The rounds after
-    the answers you pass get no answer.
+    Pass one answer for each round, or None for a round without answers. The function
+    gives no answer in the rounds after those.
     """
     api = _make_api()
     rounds = []
