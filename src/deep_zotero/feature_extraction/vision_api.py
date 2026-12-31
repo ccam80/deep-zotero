@@ -456,7 +456,10 @@ class VisionAPI:
                     "params": {
                         "model": self._model,
                         "max_tokens": _MAX_TOKENS,
-                        "system": PAGE_SYSTEM,
+                        # Cache the instructions because every request of a batch starts with them.
+                        "system": [{
+                            "type": "text", "text": PAGE_SYSTEM, "cache_control": {"type": "ephemeral"},
+                        }],
                         "output_config": {"format": {
                             "type": "json_schema", "schema": READ_SCHEMA if answers else LOCATE_SCHEMA,
                         }},
