@@ -495,11 +495,22 @@ class TestSidewaysPages:
 
         assert [_role(requests[0]) for requests in rounds] == ["a", "ar270", "ar90"]
 
-    def test_page_is_not_turned_for_ever(self, specs):
-        read, rounds = _read(specs[:1], lambda request: _located(turn=90))
+    def test_page_is_not_turned_back_to_an_image_that_the_model_has_seen(self, tmp_path):
+        path = tmp_path / "sideways.pdf"
+        with pymupdf.open() as doc:
+            doc.new_page(width=600, height=800)
+            doc.save(str(path))
+        # Ask for a quarter turn on the first image, and for the turn back on the second.
+        turns = {"a": 90, "b": 90, "ar90": 270, "br90": 270}
 
-        assert len(rounds) < 6
-        assert read[0]
+        def answer(request):
+            wide = _image(_content(request, 0)[0]).width > 600 * 2
+            return _located(_item(caption="Fig. 1. Wide" if wide else "Fig. 1. Tall"), turn=turns[_role(request)])
+
+        read, rounds = _read([PageSpec("doc__page1", path, 1)], answer)
+
+        assert [_role(requests[0]) for requests in rounds] == ["a", "ar90"]
+        assert [i.caption for i in read[0]] == ["Fig. 1. Wide"]
 
     def test_first_answer_is_kept_if_the_turned_page_fails(self, specs):
         read, rounds = _read(specs[:1], _by_role(a=_located(turn=270), b=_located(turn=270)))

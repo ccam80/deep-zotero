@@ -78,9 +78,6 @@ _BATCH_PRICE_FACTOR = 0.5
 # Leave room for thinking because Anthropic counts it towards this limit.
 _MAX_TOKENS = 64000
 
-# We turn a page again at most this many times, when the model still reports it as sideways.
-_MAX_PAGE_TURNS = 3
-
 # We give the model at most this many turns after its first answer, when it asks to see more.
 _MAX_EXTRA_TURNS = 2
 
@@ -577,7 +574,7 @@ class VisionAPI:
         """Read the figures and tables on pages, in two stages.
 
         In the first stage, locate the figures and tables of every page. Locate them again,
-        with the page turned, each time the model reports a page as sideways. In the second
+        with the page turned, each time the model asks for a turn that it has not seen. In the second
         stage, copy the cells of each table from an enlarged image of it. Ask twice for every
         page and every table, and let the model settle each difference between the two answers.
 
@@ -594,12 +591,18 @@ class VisionAPI:
         """
         jobs = {spec.page_id: _Job(spec.page_id, spec) for spec in specs}
         located: dict[str, PageAnswer] = self._settle(list(jobs.values()))
-        for _attempt in range(_MAX_PAGE_TURNS):
+        shown = {key: {0} for key in jobs}  # Turns of the images that the model has seen of each page
+        while True:
             # The model gives the turn from the image it saw, so we add it to the turn of that image.
-            sideways = [
-                _Job(key, jobs[key].spec, (jobs[key].turn + answer.turn) % 360)
-                for key, answer in located.items() if answer.turn
-            ]
+            wanted = {
+                key: (jobs[key].turn + answer.turn) % 360 for key, answer in located.items() if answer.turn
+            }
+            for key, turn in wanted.items():
+                if turn in shown[key]:
+                    # Keep the answer for this image because the model asks for one it has seen.
+                    located[key] = replace(located[key], turn=0)
+                shown[key].add(turn)
+            sideways = [_Job(key, jobs[key].spec, turn) for key, turn in wanted.items() if located[key].turn]
             if not sideways:
                 break
             logger.info("Vision: %d pages are sent again, turned", len(sideways))
