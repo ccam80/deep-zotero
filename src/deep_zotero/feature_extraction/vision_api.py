@@ -154,7 +154,8 @@ class _Job:
     thread: list[Answer] = field(default_factory=list)  # Answers that asked to see more, in order
 
 
-# Requests that a page or a table needs next, as jobs with roles. It receives the answers by role.
+# Generator that yields the next requests for a page or a table, as jobs with roles, and to
+# which you send the answers by role.
 _Flow = Generator[list[tuple[_Job, str]], dict[str, Answer], None]
 
 
@@ -540,15 +541,15 @@ class VisionAPI:
         return answers
 
     def _run(self, flows: list[_Flow]) -> None:
-        """Run flows to their end, with one batch for the requests that they all need next.
+        """Run flows to their end, sending one batch for the requests that they all need next.
 
-        A flow yields the requests that it needs, as jobs with roles, and receives the usable
-        answers by role. Send a request without a usable answer once more, in the next batch.
+        Take from each flow the jobs and roles that it yields, and send it the usable answers
+        by role. Send a request without a usable answer once more, in the next batch.
 
         Parameters
         ----------
         flows : list of generator
-            Flows to run. A flow can add flows to this list while it runs.
+            Flows to run. Flows added to this list during the run are run too.
         """
         waiting: dict[int, tuple[_Flow, list[tuple[_Job, str]], dict[str, Answer], bool]] = {}
         started = 0
@@ -658,7 +659,7 @@ class VisionAPI:
         In the first stage, locate the figures and tables of every page. In the second stage,
         copy the cells of each table from an enlarged image of it. Ask twice for every page
         and every table, and let the model settle each difference between the two answers.
-        Each batch holds the next request of every page and table, whatever its stage.
+        Put the next request of every page and table in one batch, whatever its stage.
 
         Parameters
         ----------
