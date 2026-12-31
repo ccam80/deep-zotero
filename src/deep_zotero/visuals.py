@@ -187,7 +187,8 @@ def _build_tables(
 ) -> tuple[list[ExtractedTable], int]:
     """Return the tables of a document, with their cells as the model copied them.
 
-    Give a continued table the caption of the earlier table with the same number.
+    Give a continued table the caption of the earlier table with the same number. Give a
+    continued table without a caption the caption of the last table on the previous page.
 
     Parameters
     ----------
@@ -206,6 +207,7 @@ def _build_tables(
     tables: list[ExtractedTable] = []
     tables_unread = 0
     first_captions: dict[str, str] = {}  # Caption of the first table with each number
+    last_captions: dict[int, str] = {}  # Caption of the last table on each page
     for page_num, page_items in items.items():
         n_on_page = 0
         for item in page_items:
@@ -221,6 +223,8 @@ def _build_tables(
                 if item.continued:
                     caption = first_captions.get(item.number, caption)
                 first_captions.setdefault(item.number, caption)
+            elif item.continued and not item.caption:
+                caption = last_captions.get(page_num - 1, caption)
             tables.append(ExtractedTable(
                 page_num=page_num,
                 table_index=n_on_page,
@@ -237,6 +241,7 @@ def _build_tables(
                 continues_previous=item.continued,
             ))
             n_on_page += 1
+            last_captions[page_num] = tables[-1].caption
     return tables, tables_unread
 
 

@@ -134,9 +134,40 @@ class TestTables:
         assert [t.caption for t in tables] == ["Table 1. Results", "Table 2. More", "Table 1. Results"]
         assert [t.continues_previous for t in tables] == [False, False, True]
 
+    def test_continued_table_without_a_caption_takes_the_caption_of_the_last_table_before_it(
+        self, tmp_path: Path,
+    ):
+        path = tmp_path / "long.pdf"
+        with pymupdf.open() as doc:
+            for _ in range(3):
+                doc.new_page()
+            doc.save(str(path))
+        part = _table("", "", continued=True)
+        pages = [[_table("Table 1. A", "1"), _table("Table 2. B", "2")], [part], [part]]
+
+        tables = _extract(path, FakeAPI(pages)).tables
+
+        assert [t.caption for t in tables] == ["Table 1. A", "Table 2. B", "Table 2. B", "Table 2. B"]
+
+    def test_parts_of_a_table_without_any_caption_share_one_caption(self, pdf: Path):
+        first, second = _extract(pdf, FakeAPI([[_table("", "")], [_table("", "", continued=True)]])).tables
+
+        assert first.caption == second.caption
+
+    def test_continued_table_without_a_table_on_the_previous_page_keeps_its_caption(self, tmp_path: Path):
+        path = tmp_path / "gap.pdf"
+        with pymupdf.open() as doc:
+            for _ in range(3):
+                doc.new_page()
+            doc.save(str(path))
+        pages = [[_table()], [], [_table("", "", continued=True)]]
+
+        first, second = _extract(path, FakeAPI(pages)).tables
+
+        assert second.caption != first.caption
+
     @pytest.mark.parametrize("part", [
         _table("Table 3 (continued)", "3", continued=True),
-        _table("", "", continued=True),
     ])
     def test_continued_table_without_an_earlier_table_keeps_its_caption(self, pdf: Path, part):
         first, second = _extract(pdf, FakeAPI([[_table()], [part]])).tables
