@@ -283,12 +283,12 @@ class TestLocating:
         assert "Fig. 1. One" in _texts(second[0]) and "Fig. 1. Other" in _texts(second[0])
         assert [i.caption for i in read[0]] == ["Fig. 1. Settled"]
 
-    def test_first_answer_is_kept_if_the_model_settles_nothing(self, specs):
+    def test_second_answer_is_kept_if_the_model_settles_nothing(self, specs):
         answers = _by_role(a=_located(_item(caption="Fig. 1. One")), b=_located(_item(caption="Fig. 1. Other")))
 
         read, _ = _read(specs[:1], answers)
 
-        assert [i.caption for i in read[0]] == ["Fig. 1. One"]
+        assert [i.caption for i in read[0]] == ["Fig. 1. Other"]
 
     def test_single_answer_is_used_as_it_is(self, specs):
         read, rounds = _read(specs[:1], _by_role(b=_located()))
@@ -303,9 +303,9 @@ class TestLocating:
         assert read == [None, None, None]
 
     def test_other_pages_are_sent_when_asked_for(self, specs):
-        answers = _by_role(a=_located(pages=[1, 2, 3, 9]), b=_located(pages=[1]), more1=_located())
+        asking = _located(pages=[1, 2, 3, 9])
 
-        _read_items, [_first, second] = _read(specs[1:2], answers)
+        _read_items, [_first, second] = _read(specs[1:2], _by_role(a=asking, b=asking, more1=_located()))
 
         question, answer, extra = second[0]["params"]["messages"]
         assert (question["role"], answer["role"], extra["role"]) == ("user", "assistant", "user")
@@ -418,6 +418,36 @@ class TestReading:
         # Expect each image to show its dark table, at a higher resolution than the page.
         assert first.width > wide.width * _image(page_image).width / 600
         assert first.pixel(first.width // 2, first.height // 2)[0] < 128
+
+    def test_two_copies_are_read_from_images_of_different_widths_that_include_the_caption(self, tmp_path):
+        path = tmp_path / "table.pdf"
+        table, caption = pymupdf.Rect(200, 300, 400, 400), pymupdf.Rect(200, 250, 400, 270)
+        with pymupdf.open() as doc:
+            page = doc.new_page(width=600, height=800)
+            page.draw_rect(table, color=None, fill=(0, 0, 0))
+            page.draw_rect(caption, color=None, fill=(0, 0, 0))
+            doc.save(str(path))
+
+        def answer(request):
+            if _is_for_table(request):
+                return _cells()
+            scale = _image(_content(request, 0)[0]).width / 600
+            item = self._table(box=[round(v * scale) for v in table])
+            return _located({**item, "caption_box": [round(v * scale) for v in caption]})
+
+        _read_items, [_located_round, reading] = _read([PageSpec("doc__page1", path, 1)], answer)
+
+        first, second = (_image(_content(request)[3]) for request in reading)
+        # Expect white above the caption in both images, and more of it in the second.
+        white_rows = [
+            next(y for y in range(image.height) if image.pixel(image.width // 2, y)[0] < 128) / image.height
+            for image in (first, second)
+        ]
+        assert 0 < white_rows[0] < white_rows[1]
+        # Expect the white gap between the caption and the table in both images.
+        for image in (first, second):
+            column = [image.pixel(image.width // 2, y)[0] < 128 for y in range(image.height)]
+            assert sum(a != b for a, b in zip(column, column[1:])) == 4
 
     def test_model_settles_two_copies_that_differ(self, specs):
         other = [["Group", "Mean"], ["A", "0.5"]]
@@ -536,3 +566,44 @@ class TestSidewaysPages:
         crop = _image(_content(rounds[-1][0])[3])
         assert _role(rounds[-1][0]) == "ar90"
         assert crop.width > crop.height
+
+
+class TestBatches:
+    def test_one_batch_holds_the_next_request_of_every_page_and_table(self, specs):
+        table = _item("table", (100, 100, 500, 200), "Table 1. Results")
+
+        def answer(request):
+            page = request["custom_id"].split("__")[1]
+            role = _role(request)
+            if _is_for_table(request):
+                return _cells()
+            if page == "page1":
+                # The first page is clear at once, so that its table is read in the second batch.
+                return _located(table)
+            if page == "page2":
+                # The two answers for the second page differ, so that the model settles them.
+                return _located(_item(caption={"a": "Fig. 1. One", "b": "Fig. 1. Other"}.get(role, "Fig. 1.")))
+            # The third page is sideways, so that it is located again on a turned image.
+            return _located(turn=0 if "r90" in role else 90)
+
+        _read_items, rounds = _read(specs, answer)
+
+        sent = [sorted("__".join(r["custom_id"].split("__")[1:]) for r in requests) for requests in rounds]
+        assert sent == [
+            ["page1__a", "page1__b", "page2__a", "page2__b", "page3__a", "page3__b"],
+            ["page1__t0__a", "page1__t0__b", "page2__settle", "page3__ar90", "page3__br90"],
+        ]
+
+    def test_request_without_an_answer_is_sent_once_more_with_the_next_batch(self, specs):
+        failed = []
+
+        def answer(request):
+            if request["custom_id"].endswith("page1__a") and not failed:
+                failed.append(request)
+                return None
+            return _located()
+
+        read, rounds = _read(specs[:2], answer)
+
+        assert [[_role(r) for r in requests] for requests in rounds] == [["a", "b", "a", "b"], ["a"]]
+        assert all(read)

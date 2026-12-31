@@ -8,7 +8,7 @@ import json
 import logging
 import re
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Generator, Iterable, Iterator
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -84,6 +84,10 @@ _MAX_EXTRA_TURNS = 2
 # Anthropic keeps a cached part of a request for five minutes, which covers the requests of one batch.
 _CACHED = {"type": "ephemeral"}
 
+# We add this many points around a table and its caption in the image for the first copy,
+# and in the image for every other request, so that text beside the box is in the image.
+_TABLE_MARGINS = (24.0, 48.0)
+
 _MAX_EXTRA_PAGES = 4
 _MAX_ZOOMS = 8
 _MAX_TABLES = 12
@@ -148,6 +152,10 @@ class _Job:
     table: PageItem | None = None  # Table to read, or None to locate on the page
     rivals: tuple[Answer, Answer] | None = None  # Two answers that differ, for the model to settle
     thread: list[Answer] = field(default_factory=list)  # Answers that asked to see more, in order
+
+
+# Requests that a page or a table needs next, as jobs with roles. It receives the answers by role.
+_Flow = Generator[list[tuple[_Job, str]], dict[str, Answer], None]
 
 
 def _append_cost_entries(path: Path, new_entries: list[CostEntry]) -> None:
@@ -382,8 +390,8 @@ class VisionAPI:
         Parameters
         ----------
         asks : list of tuple
-            Jobs with the role of each request. Put the roles of a job next to each other, and
-            the jobs of a document together, so that you render each page once.
+            Jobs with the role of each request. Put the jobs of a document together, so that
+            you open it once.
         views : dict of str to PageView
             Dictionary to which to add the view of each job's page image, by job key.
 
@@ -393,37 +401,38 @@ class VisionAPI:
             Batch request.
         """
         doc = None
-        built: tuple[_Job, dict] | None = None
         try:
             for job, role in asks:
-                if built is None or built[0] is not job:
-                    if doc is None or doc.name != str(job.spec.pdf_path):
-                        if doc is not None:
-                            doc.close()
-                        doc = pymupdf.open(str(job.spec.pdf_path))
-                    try:
-                        messages, views[job.key] = self._build_messages(doc, job)
-                    except Exception as exc:
-                        logger.warning(
-                            "Could not render page %d of %s: %s", job.spec.page_num, doc.name, exc,
-                        )
-                        built = None
-                        continue
-                    schema = LOCATE_SCHEMA if job.table is None else READ_SCHEMA
-                    built = job, {
+                if doc is None or doc.name != str(job.spec.pdf_path):
+                    if doc is not None:
+                        doc.close()
+                    doc = pymupdf.open(str(job.spec.pdf_path))
+                try:
+                    messages, views[job.key] = self._build_messages(doc, job, role)
+                except Exception as exc:
+                    logger.warning(
+                        "Could not render page %d of %s: %s", job.spec.page_num, doc.name, exc,
+                    )
+                    continue
+                schema = LOCATE_SCHEMA if job.table is None else READ_SCHEMA
+                yield {
+                    "custom_id": build_custom_id(job.key, _role(role, job.turn)),
+                    "params": {
                         "model": self._model,
                         "max_tokens": _MAX_TOKENS,
                         # Cache the instructions because every request starts with them.
                         "system": [{"type": "text", "text": PAGE_SYSTEM, "cache_control": _CACHED}],
                         "output_config": {"format": {"type": "json_schema", "schema": schema}},
                         "messages": messages,
-                    }
-                yield {"custom_id": build_custom_id(job.key, _role(role, job.turn)), "params": built[1]}
+                    },
+                }
         finally:
             if doc is not None:
                 doc.close()
 
-    def _build_messages(self, doc: pymupdf.Document, job: _Job) -> tuple[list[dict], PageView]:
+    def _build_messages(
+        self, doc: pymupdf.Document, job: _Job, role: str,
+    ) -> tuple[list[dict], PageView]:
         """Return the messages of a job's request, and the view of its page image.
 
         Start with the page image and its text, marked for the cache, because every request
@@ -466,7 +475,8 @@ class VisionAPI:
             add(
                 f"This is stage 2. Read the table at {view.to_pixels(table.bbox)} of the page "
                 f"image, with the caption {table.caption!r}. The table, enlarged:",
-                render_table(page, table, job.turn),
+                # Give the first copy a closer image than the second, so that the two differ.
+                render_table(page, table, job.turn, _TABLE_MARGINS[role != "a"]),
             )
         if job.rivals is not None:
             first, second = job.rivals
@@ -500,88 +510,160 @@ class VisionAPI:
         messages[-1]["content"][-1]["cache_control"] = _CACHED
         return messages, view
 
-    def _ask(self, jobs: list[_Job], roles: tuple[str, ...]) -> dict[str, dict[str, Answer]]:
-        """Return the usable answers for some jobs, by job key and role.
-
-        Send each job once for each role, and send a request without a usable answer once more.
-        """
-        answers: dict[str, dict[str, Answer]] = {job.key: {} for job in jobs}
-        for _attempt in range(2):
-            asks = [(job, role) for job in jobs for role in roles if role not in answers[job.key]]
-            if not asks:
-                break
-            views: dict[str, PageView] = {}
-            raw = self._submit_and_poll(self._build_requests(asks, views))
-            for job, role in asks:
-                text = raw.get(build_custom_id(job.key, _role(role, job.turn)))
-                if text is None or job.key not in views:
-                    continue
-                parse = parse_page_response if job.table is None else parse_table_response
-                answer = parse(text, views[job.key])
-                if answer is not None:
-                    answers[job.key][role] = answer
-        return answers
-
-    def _settle(self, jobs: list[_Job]) -> dict[str, Answer]:
-        """Return one answer for each job that the model answered, by job key.
-
-        Ask twice for every job. Where the two answers differ, show both to the model and
-        take the answer that it settles on. Then give the model another turn each time it
-        asks to see other pages or an enlarged area, up to ``_MAX_EXTRA_TURNS`` turns.
+    def _ask(self, asks: list[tuple[_Job, str]]) -> dict[tuple[str, str], Answer]:
+        """Send one batch with the request of each job and role.
 
         Parameters
         ----------
-        jobs : list of _Job
-            Jobs of one stage, with the jobs of a document together.
+        asks : list of tuple
+            Jobs with the role of each request.
 
         Returns
         -------
-        dict of str to Answer
-            Settled answers. A job without any usable answer is left out.
+        dict of (str, str) to Answer
+            Usable answers by job key and role.
         """
-        settled: dict[str, Answer] = {}
-        differing: list[_Job] = []
-        for job, answers in zip(jobs, self._ask(jobs, ("a", "b")).values(), strict=True):
-            first, second = answers.get("a"), answers.get("b")
-            if first is not None and second is not None and not first.agrees_with(second):
-                job.rivals = (first, second)
-                differing.append(job)
-            elif first is not None or second is not None:
-                settled[job.key] = first or second
-        if differing:
-            logger.info("Vision: the two answers differ for %d of %d requests", len(differing), len(jobs))
-            for job, answers in zip(differing, self._ask(differing, ("settle",)).values(), strict=True):
-                if "settle" in answers:
-                    settled[job.key] = answers["settle"]
-                else:
-                    # Continue from the first answer because we have no settled one.
-                    settled[job.key], job.rivals = job.rivals[0], None
+        # Keep the requests of a document, of a page and of a job together, to open each
+        # document once and to send requests that share a cached start one after the other.
+        asks = sorted(asks, key=lambda ask: (str(ask[0].spec.pdf_path), ask[0].spec.page_num, ask[0].key, ask[1]))
+        views: dict[str, PageView] = {}
+        raw = self._submit_and_poll(self._build_requests(asks, views))
+        answers: dict[tuple[str, str], Answer] = {}
+        for job, role in asks:
+            text = raw.get(build_custom_id(job.key, _role(role, job.turn)))
+            if text is None or job.key not in views:
+                continue
+            parse = parse_page_response if job.table is None else parse_table_response
+            answer = parse(text, views[job.key])
+            if answer is not None:
+                answers[job.key, role] = answer
+        return answers
 
-        for n in range(1, _MAX_EXTRA_TURNS + 1):
-            asking = [job for job in jobs if job.key in settled and settled[job.key].needs_more]
-            if not asking:
+    def _run(self, flows: list[_Flow]) -> None:
+        """Run flows to their end, with one batch for the requests that they all need next.
+
+        A flow yields the requests that it needs, as jobs with roles, and receives the usable
+        answers by role. Send a request without a usable answer once more, in the next batch.
+
+        Parameters
+        ----------
+        flows : list of generator
+            Flows to run. A flow can add flows to this list while it runs.
+        """
+        waiting: dict[int, tuple[_Flow, list[tuple[_Job, str]], dict[str, Answer], bool]] = {}
+        started = 0
+        while True:
+            for flow in flows[started:]:
+                try:
+                    waiting[id(flow)] = flow, next(flow), {}, False
+                except StopIteration:
+                    pass
+            started = len(flows)
+            if not waiting:
                 break
-            logger.info("Vision: the model asked to see more for %d requests", len(asking))
-            for job in asking:
-                job.thread.append(settled[job.key])
+            answers = self._ask([ask for _, asks, _, _ in waiting.values() for ask in asks])
+            for key, (flow, asks, got, is_retry) in list(waiting.items()):
+                got.update({role: answers[job.key, role] for job, role in asks if (job.key, role) in answers})
+                missing = [(job, role) for job, role in asks if role not in got]
+                if missing and not is_retry:
+                    waiting[key] = flow, missing, got, True
+                    continue
+                try:
+                    waiting[key] = flow, flow.send(got), {}, False
+                except StopIteration:
+                    del waiting[key]
+
+    @staticmethod
+    def _settle(job: _Job) -> Generator[list[tuple[_Job, str]], dict[str, Answer], Answer | None]:
+        """Yield the requests that settle one answer for a job, and return that answer.
+
+        Ask twice. If the two answers differ, show both to the model and take the answer
+        that it settles on. Then give the model another turn each time it asks to see other
+        pages or an enlarged area, up to ``_MAX_EXTRA_TURNS`` turns.
+
+        Returns
+        -------
+        Answer or None
+            Settled answer, or None if the model gave no usable answer.
+        """
+        answers = yield [(job, "a"), (job, "b")]
+        first, second = answers.get("a"), answers.get("b")
+        if first is not None and second is not None and not first.agrees_with(second):
+            job.rivals = (first, second)
+            answer = (yield [(job, "settle")]).get("settle")
+            if answer is None:
+                # Continue from the second answer because we have no settled one.
+                answer, job.rivals = second, None
+        else:
+            answer = second or first
+        if answer is None:
+            return None
+        for n in range(1, _MAX_EXTRA_TURNS + 1):
+            if not answer.needs_more:
+                break
+            job.thread.append(answer)
             role = f"more{n}"
-            for job, answers in zip(asking, self._ask(asking, (role,)).values(), strict=True):
-                # Keep the answer before the request, without the request, if this turn fails.
-                settled[job.key] = answers.get(role) or replace(settled[job.key], pages=[], zooms=[])
-        return settled
+            # Keep the answer before the request, without the request, if this turn fails.
+            answer = (yield [(job, role)]).get(role) or replace(answer, pages=[], zooms=[])
+        return answer
+
+    def _read_page(
+        self, spec: PageSpec, located: dict[str, list[PageItem]], flows: list[_Flow],
+    ) -> _Flow:
+        """Yield the requests that locate the figures and tables of a page.
+
+        Locate again, with the page turned, each time the model asks for a turn that it has
+        not seen. Then add a flow that reads each table.
+
+        Parameters
+        ----------
+        spec : PageSpec
+            Page to read.
+        located : dict of str to list of PageItem
+            Dictionary to which to add the items of the page, by page ID.
+        flows : list of generator
+            List to which to add the flows that read the tables.
+        """
+        answer, answered_turn = None, 0
+        turn, shown = 0, {0}  # Turns of the images that the model has seen of the page
+        while True:
+            new = yield from self._settle(_Job(spec.page_id, spec, turn))
+            if new is None:
+                break
+            answer, answered_turn = new, turn
+            # The model gives the turn from the image it saw, so we add it to the turn of that image.
+            turn = (turn + answer.turn) % 360
+            if turn in shown:
+                break
+            shown.add(turn)
+        if answer is None:
+            return
+        located[spec.page_id] = answer.items
+        tables = [item for item in answer.items if item.kind == "table"]
+        for position, table in enumerate(tables[:_MAX_TABLES]):
+            job = _Job(f"{spec.page_id}__t{position}", spec, answered_turn, table)
+            flows.append(self._read_table(job))
+
+    def _read_table(self, job: _Job) -> _Flow:
+        """Yield the requests that copy the cells of a table, and store the cells in the table."""
+        answer = yield from self._settle(job)
+        if answer is not None:
+            job.table.rows, job.table.notes, job.table.continued = (
+                answer.rows, answer.notes, answer.continued,
+            )
 
     def read_pages_batch(self, specs: list[PageSpec]) -> list[list[PageItem] | None]:
         """Read the figures and tables on pages, in two stages.
 
-        In the first stage, locate the figures and tables of every page. Locate them again,
-        with the page turned, each time the model asks for a turn that it has not seen. In the second
-        stage, copy the cells of each table from an enlarged image of it. Ask twice for every
-        page and every table, and let the model settle each difference between the two answers.
+        In the first stage, locate the figures and tables of every page. In the second stage,
+        copy the cells of each table from an enlarged image of it. Ask twice for every page
+        and every table, and let the model settle each difference between the two answers.
+        Each batch holds the next request of every page and table, whatever its stage.
 
         Parameters
         ----------
         specs : list of PageSpec
-            Pages to read, with the pages of a document together.
+            Pages to read.
 
         Returns
         -------
@@ -589,44 +671,8 @@ class VisionAPI:
             Figures and tables on each page, in the order of ``specs``, or None for a page
             without a usable answer. A table that the model could not read has no rows.
         """
-        jobs = {spec.page_id: _Job(spec.page_id, spec) for spec in specs}
-        located: dict[str, PageAnswer] = self._settle(list(jobs.values()))
-        shown = {key: {0} for key in jobs}  # Turns of the images that the model has seen of each page
-        while True:
-            # The model gives the turn from the image it saw, so we add it to the turn of that image.
-            wanted = {
-                key: (jobs[key].turn + answer.turn) % 360 for key, answer in located.items() if answer.turn
-            }
-            for key, turn in wanted.items():
-                if turn in shown[key]:
-                    # Keep the answer for this image because the model asks for one it has seen.
-                    located[key] = replace(located[key], turn=0)
-                shown[key].add(turn)
-            sideways = [_Job(key, jobs[key].spec, turn) for key, turn in wanted.items() if located[key].turn]
-            if not sideways:
-                break
-            logger.info("Vision: %d pages are sent again, turned", len(sideways))
-            turned = self._settle(sideways)
-            for job in sideways:
-                if job.key in turned:
-                    jobs[job.key], located[job.key] = job, turned[job.key]
-                else:
-                    # Keep the last answer and its turn for a page that has no answer for the new turn.
-                    located[job.key] = replace(located[job.key], turn=0)
-
-        table_jobs = [
-            _Job(f"{key}__t{position}", jobs[key].spec, jobs[key].turn, table)
-            for key, answer in located.items()
-            for position, table in enumerate(
-                [item for item in answer.items if item.kind == "table"][:_MAX_TABLES]
-            )
-        ]
-        logger.info("Vision: reading %d tables", len(table_jobs))
-        read: dict[str, TableAnswer] = self._settle(table_jobs)
-        for job in table_jobs:
-            if job.key in read:
-                answer = read[job.key]
-                job.table.rows, job.table.notes, job.table.continued = (
-                    answer.rows, answer.notes, answer.continued,
-                )
-        return [located[s.page_id].items if s.page_id in located else None for s in specs]
+        located: dict[str, list[PageItem]] = {}
+        flows: list[_Flow] = []
+        flows.extend(self._read_page(spec, located, flows) for spec in specs)
+        self._run(flows)
+        return [located.get(spec.page_id) for spec in specs]

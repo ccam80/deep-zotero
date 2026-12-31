@@ -16,9 +16,6 @@ _MAX_IMAGE_EDGE = 2576
 _MAX_IMAGE_TOKENS = 4784
 _IMAGE_PATCH = 28
 
-# We add this many points around a table because the model can place an edge on the content.
-_TABLE_MARGIN = 8.0
-
 # We render no finer than this because a page has no more detail to show.
 _MAX_DPI = 600
 
@@ -321,13 +318,12 @@ def render_zoom(page: pymupdf.Page, zoom: Zoom) -> pymupdf.Pixmap:
     return _render(page, pymupdf.Rect(zoom.bbox) & page.rect, zoom.turn)[0]
 
 
-def render_table(page: pymupdf.Page, table: PageItem, turn: int) -> pymupdf.Pixmap:
-    """Render a table with its caption and a margin, turned, as large as you can send it."""
+def render_table(page: pymupdf.Page, table: PageItem, turn: int, margin: float) -> pymupdf.Pixmap:
+    """Render a table with its caption and a margin in points, turned, as large as you can send it."""
     rect = pymupdf.Rect(table.bbox)
     if table.caption_bbox is not None:
         rect |= pymupdf.Rect(table.caption_bbox)
-    margin = (-_TABLE_MARGIN, -_TABLE_MARGIN, _TABLE_MARGIN, _TABLE_MARGIN)
-    return _render(page, (rect + margin) & page.rect, turn)[0]
+    return _render(page, (rect + (-margin, -margin, margin, margin)) & page.rect, turn)[0]
 
 
 def _parse_requests(answer: dict, view: PageView) -> dict:
