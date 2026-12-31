@@ -370,7 +370,7 @@ class TestReadPages:
             ]
             xs, ys = zip(*dark)
             box = (min(xs), min(ys), max(xs) + 1, max(ys) + 1)
-            return {request["custom_id"]: self._answer(box, turn=90)}
+            return {request["custom_id"]: self._answer(box)}
 
         with patch.object(api, "_submit_and_poll", submit):
             [[item]] = api.read_pages_batch([PageSpec("doc__page1", path, 1)])
@@ -379,6 +379,21 @@ class TestReadPages:
         assert len(images) == 2
         assert (turned.width > turned.height) and (upright.height > upright.width)
         assert item.bbox == pytest.approx(tuple(mark), abs=3)
+
+    def test_page_is_turned_again_until_the_model_reports_it_upright(self, specs):
+        _read, later_rounds = self._ask(
+            specs[:1], self._answer(turn=270), self._answer(turn=180), self._answer(caption="Fig. 1. Upright"),
+        )
+
+        # Expect a turn of 270 and then of 270 + 180, which the request IDs name.
+        ids = [requests[0]["custom_id"] for requests in later_rounds]
+        assert [i.rsplit("__", 1)[1] for i in ids] == ["turn1r270", "turn1r90"]
+
+    def test_page_is_not_turned_for_ever(self, specs):
+        read, later_rounds = self._ask(specs[:1], *[self._answer(turn=90)] * 20)
+
+        assert len(later_rounds) < 6
+        assert read[0]
 
     def test_first_answer_is_kept_if_the_turned_page_fails(self, specs):
         read, turned_rounds = self._ask(specs[:1], self._answer(turn=270), None)

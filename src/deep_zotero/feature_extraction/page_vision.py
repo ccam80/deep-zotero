@@ -27,7 +27,9 @@ PAGE_SYSTEM = """You read the figures and tables on one page of a document.
 You get an image of the page, and the text that the PDF file stores for the page. The stored \
 text can be missing, out of order or wrong. Where it differs from the image, follow the image.
 
-First give turn, the clockwise degrees by which to turn the page image so that its figures and tables are upright. For most pages this is 0. If it is not 0, you get the page again, turned.
+First give turn, the clockwise degrees by which to turn the image you see so that its figures \
+and tables are upright. For most pages this is 0. If it is not 0, you get the page again, \
+turned. If that image is still not upright, give the turn it needs.
 
 Return every figure and every table on the page. For each one give:
 - kind: "figure" or "table".

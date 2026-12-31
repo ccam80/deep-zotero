@@ -9,7 +9,7 @@ import logging
 import re
 import time
 from collections.abc import Iterable, Iterator
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -78,6 +78,9 @@ _MAX_TOKENS = 64000
 _MAX_TURNS = 3
 
 # We send at most this many other pages and zoomed areas in a turn, to limit its cost.
+# We turn a page again at most this many times, when the model still reports it as sideways.
+_MAX_PAGE_TURNS = 3
+
 _MAX_EXTRA_PAGES = 4
 _MAX_ZOOMS = 8
 _MAX_TABLES = 12
@@ -521,7 +524,7 @@ class VisionAPI:
     def read_pages_batch(self, specs: list[PageSpec]) -> list[list[PageItem] | None]:
         """Read the figures and tables on pages.
 
-        Ask again, with the page turned, for each page that the model reports as sideways.
+        Ask again, with the page turned, each time the model reports a page as sideways.
         Then send each page that has a table again with every table enlarged, so that the
         model checks the cells. Give the model another turn each time it asks to see other
         pages or an enlarged area, up to ``_MAX_TURNS`` turns.
@@ -538,14 +541,23 @@ class VisionAPI:
             without a usable answer.
         """
         new = self._ask_about_pages(specs, {}, {})
-        turns = {s.page_id: new[s.page_id].turn for s in specs if s.page_id in new and new[s.page_id].turn}
-        if turns:
-            logger.info("Vision: %d pages are sideways", len(turns))
-            turned = self._ask_about_pages([s for s in specs if s.page_id in turns], {}, turns)
-            # Keep the answer for the first image of a page that has no answer for its turned image.
-            for page_id in set(turns) - set(turned):
-                del turns[page_id]
-            new.update(turned)
+        turns: dict[str, int] = {}
+        for _attempt in range(_MAX_PAGE_TURNS):
+            # The model gives the turn from the image it saw, so we add it to the turn of that image.
+            wanted = {
+                page_id: (turns.get(page_id, 0) + answer.turn) % 360
+                for page_id, answer in new.items() if answer.turn
+            }
+            sideways = [s for s in specs if s.page_id in wanted]
+            if not sideways:
+                break
+            logger.info("Vision: %d pages are sent again, turned", len(sideways))
+            turned = self._ask_about_pages(sideways, {}, {**turns, **wanted})
+            # Keep the last answer and its turn for a page that has no answer for the new turn.
+            for page_id, answer in turned.items():
+                turns[page_id] = wanted[page_id]
+            for spec in sideways:
+                new[spec.page_id] = turned.get(spec.page_id) or replace(new[spec.page_id], turn=0)
 
         answers: dict[str, list[PageAnswer]] = {}
         asking = specs
