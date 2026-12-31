@@ -187,6 +187,8 @@ def _build_tables(
 ) -> tuple[list[ExtractedTable], int]:
     """Return the tables of a document, with their cells as the model copied them.
 
+    Give a continued table the caption of the earlier table with the same number.
+
     Parameters
     ----------
     doc : pymupdf.Document
@@ -203,6 +205,7 @@ def _build_tables(
     """
     tables: list[ExtractedTable] = []
     tables_unread = 0
+    first_captions: dict[str, str] = {}  # Caption of the first table with each number
     for page_num, page_items in items.items():
         n_on_page = 0
         for item in page_items:
@@ -214,6 +217,10 @@ def _build_tables(
                 continue
             n_cols = max(len(row) for row in item.rows)
             caption = item.caption or f"{SYNTHETIC_CAPTION_PREFIX}table on page {page_num}"
+            if item.number and item.caption:
+                if item.continued:
+                    caption = first_captions.get(item.number, caption)
+                first_captions.setdefault(item.number, caption)
             tables.append(ExtractedTable(
                 page_num=page_num,
                 table_index=n_on_page,

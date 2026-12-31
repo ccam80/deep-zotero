@@ -125,13 +125,24 @@ class TestTables:
 
         assert [(t.page_num, t.table_index) for t in tables] == [(1, 0), (1, 1), (2, 0)]
 
-    def test_continued_table_keeps_what_the_model_gave(self, pdf: Path):
-        part = _table("Table 1. Results", "1", continued=True)
+    def test_continued_table_takes_the_caption_of_the_earlier_table_with_its_number(self, pdf: Path):
+        other = _table("Table 2. More", "2")
+        part = _table("Table 1 (continued)", "1", continued=True)
 
+        tables = _extract(pdf, FakeAPI([[_table(), other], [part]])).tables
+
+        assert [t.caption for t in tables] == ["Table 1. Results", "Table 2. More", "Table 1. Results"]
+        assert [t.continues_previous for t in tables] == [False, False, True]
+
+    @pytest.mark.parametrize("part", [
+        _table("Table 3 (continued)", "3", continued=True),
+        _table("", "", continued=True),
+    ])
+    def test_continued_table_without_an_earlier_table_keeps_its_caption(self, pdf: Path, part):
         first, second = _extract(pdf, FakeAPI([[_table()], [part]])).tables
 
-        assert (first.continues_previous, second.continues_previous) == (False, True)
-        assert (second.caption, second.number) == (first.caption, first.number)
+        assert second.caption != first.caption
+        assert second.continues_previous
 
     def test_answers_go_to_the_right_document(self, pdf: Path):
         api = FakeAPI([[_table("Table 1. A")], [], [], [_table("Table 1. B")]])

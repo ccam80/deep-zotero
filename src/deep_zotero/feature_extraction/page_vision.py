@@ -37,9 +37,7 @@ Return every figure and every table on the page. For each one give:
 - caption: its full caption or title as printed, starting with its label, or "" if it has none.
 - caption_box: the box around its caption, or [] if it has none.
 - number: its number as printed in the caption, such as "4", "II" or "A1", or "" if it has none.
-- continued: true if it is a later part of a table that began on an earlier page. Its full \
-caption is then printed where the table began, so ask to see that page, and give the caption \
-and number from there.
+- continued: true if it is a later part of a table that began on an earlier page.
 - rows: for a table, a copy of the table, cell for cell. For a figure, [].
 - notes: for a table, the notes printed under it, or "".
 
