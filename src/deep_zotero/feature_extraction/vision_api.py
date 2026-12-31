@@ -17,8 +17,9 @@ import anthropic
 import pymupdf
 
 from .page_vision import (
-    PAGE_SCHEMA,
+    LOCATE_SCHEMA,
     PAGE_SYSTEM,
+    READ_SCHEMA,
     PageAnswer,
     PageItem,
     PageSpec,
@@ -74,12 +75,15 @@ _BATCH_PRICE_FACTOR = 0.5
 # Leave room for thinking because Anthropic counts it towards this limit.
 _MAX_TOKENS = 64000
 
-# We give the model at most this many turns for a page. It sees its tables enlarged in the second.
-_MAX_TURNS = 3
+# We give the model at most this many turns for a page. It locates in the first and reads in the rest.
+_MAX_TURNS = 4
 
 # We send at most this many other pages and zoomed areas in a turn, to limit its cost.
 # We turn a page again at most this many times, when the model still reports it as sideways.
 _MAX_PAGE_TURNS = 3
+
+# We take a table to be one that the model saw before when their boxes share this much area.
+_MIN_SAME_TABLE_OVERLAP = 0.5
 
 _MAX_EXTRA_PAGES = 4
 _MAX_ZOOMS = 8
@@ -133,6 +137,30 @@ def build_custom_id(table_id: str, role: str) -> str:
 def _role(turn: int, page_turn: int) -> str:
     """Return the role of a page request, for its ID and for the cost log."""
     return f"turn{turn}" + (f"r{page_turn}" if page_turn else "")
+
+
+def _is_same_table(a: PageItem, b: PageItem) -> bool:
+    """Return True if two tables of a page have nearly the same box."""
+    first, second = pymupdf.Rect(a.bbox), pymupdf.Rect(b.bbox)
+    shared = abs(first & second)
+    return shared >= _MIN_SAME_TABLE_OVERLAP * (abs(first) + abs(second) - shared)
+
+
+def _drop_cells_not_read_enlarged(answer: PageAnswer, earlier: PageAnswer) -> None:
+    """Empty, in place, each table that the model copied without an enlarged image.
+
+    Parameters
+    ----------
+    answer : PageAnswer
+        New answer for a page.
+    earlier : PageAnswer
+        Answer before it. The model saw its tables without cells enlarged, and its tables
+        with cells in an earlier turn.
+    """
+    seen = [item for item in earlier.items if item.kind == "table"]
+    for item in answer.items:
+        if item.kind == "table" and not any(_is_same_table(item, other) for other in seen):
+            item.rows, item.notes = [], ""
 
 
 def _append_cost_entries(path: Path, new_entries: list[CostEntry]) -> None:
@@ -416,7 +444,7 @@ class VisionAPI:
                             {"role": "assistant", "content": answer.raw_text},
                             {"role": "user", "content": self._build_extra_images(
                                 doc, spec, answer, view.turn,
-                                with_tables=turn == 2, is_last=turn == _MAX_TURNS,
+                                is_first=turn == 2, is_last=turn == _MAX_TURNS,
                             )},
                         ]
                 except Exception as exc:
@@ -429,7 +457,9 @@ class VisionAPI:
                         "model": self._model,
                         "max_tokens": _MAX_TOKENS,
                         "system": PAGE_SYSTEM,
-                        "output_config": {"format": {"type": "json_schema", "schema": PAGE_SCHEMA}},
+                        "output_config": {"format": {
+                            "type": "json_schema", "schema": READ_SCHEMA if answers else LOCATE_SCHEMA,
+                        }},
                         "messages": messages,
                     },
                 }
@@ -443,7 +473,7 @@ class VisionAPI:
         spec: PageSpec,
         answer: PageAnswer,
         page_turn: int,
-        with_tables: bool,
+        is_first: bool,
         is_last: bool,
     ) -> list[dict]:
         """Return the images to send after an answer, each after a line of description.
@@ -458,8 +488,8 @@ class VisionAPI:
             Answer with the tables and the requests of the model.
         page_turn : int
             Clockwise degrees by which the page image is turned.
-        with_tables : bool
-            True to include an enlarged image of each table in the answer.
+        is_first : bool
+            True if the answer is the one that locates the figures and tables.
         is_last : bool
             True if the model gets no turn after the next one.
 
@@ -473,10 +503,16 @@ class VisionAPI:
         def add(text: str, image: pymupdf.Pixmap) -> None:
             content.extend([{"type": "text", "text": text}, _image_block(image)])
 
-        tables = answer.tables[:_MAX_TABLES] if with_tables else []
-        for position, table in enumerate(tables, 1):
+        tables = answer.unread_tables[:_MAX_TABLES]
+        # A table without a caption, or one marked as continued, could continue the previous page.
+        if spec.page_num > 1 and any(not table.caption or table.continued for table in tables):
             add(
-                f"Table {position} of your answer, enlarged:",
+                f"Page {spec.page_num - 1}, the previous page:",
+                render_page(load_page(doc, spec.page_num - 1), page_turn)[0],
+            )
+        for table in tables:
+            add(
+                f"The table {table.caption[:60]!r} of your answer, enlarged:",
                 render_table(load_page(doc, spec.page_num), table, page_turn),
             )
 
@@ -491,9 +527,11 @@ class VisionAPI:
         content.append({
             "type": "text",
             "text": (
-                ("Check every cell of each table against its enlarged image. " if tables else "")
-                + f"Return your whole answer for page {spec.page_num} again, corrected where you "
-                "need to, with its boxes in pixels of the first page image."
+                ("This is stage 2. Look at the page once more and correct your first answer. "
+                 if is_first else "")
+                + ("Copy the cells of each table above from its enlarged image. " if tables else "")
+                + f"Return your whole answer for page {spec.page_num}, with its boxes in pixels "
+                "of the first page image."
                 + (" This is your last turn, so ask for nothing more." if is_last else "")
             ),
         })
@@ -524,10 +562,11 @@ class VisionAPI:
     def read_pages_batch(self, specs: list[PageSpec]) -> list[list[PageItem] | None]:
         """Read the figures and tables on pages.
 
-        Ask again, with the page turned, each time the model reports a page as sideways.
-        Then send each page that has a table again with every table enlarged, so that the
-        model checks the cells. Give the model another turn each time it asks to see other
-        pages or an enlarged area, up to ``_MAX_TURNS`` turns.
+        Locate the figures and tables in the first turn, and ask again, with the page
+        turned, each time the model reports a page as sideways. In the second turn the
+        model looks at every page again and copies the cells of each table from an enlarged
+        image. Give the model another turn while a table has no cells, or each time it asks
+        to see other pages or an enlarged area, up to ``_MAX_TURNS`` turns.
 
         Parameters
         ----------
@@ -566,12 +605,14 @@ class VisionAPI:
                 logger.info("Vision: %d pages get turn %d", len(asking), turn)
                 new = self._ask_about_pages(asking, answers, turns)
             for page_id, answer in new.items():
+                if page_id in answers:
+                    _drop_cells_not_read_enlarged(answer, answers[page_id][-1])
                 answers.setdefault(page_id, []).append(answer)
             # Keep the last answer of a page that has no new one.
             asking = [
                 s for s in asking
                 if s.page_id in new
-                and (new[s.page_id].needs_more or (turn == 1 and new[s.page_id].tables))
+                and (turn == 1 or new[s.page_id].needs_more or new[s.page_id].unread_tables)
             ]
             if not asking:
                 break

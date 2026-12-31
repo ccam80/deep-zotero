@@ -156,58 +156,74 @@ class TestSubmitAndPoll:
         assert self._run([]) == ({}, [], [])
 
 
-class TestReadPages:
-    @pytest.fixture
-    def specs(self, tmp_path):
-        path = tmp_path / "paper.pdf"
-        with pymupdf.open() as doc:
-            for n in range(3):
-                doc.new_page(width=600, height=800).insert_text((100, 100), f"Words on page {n + 1}")
-            doc.save(str(path))
-        return [PageSpec(f"doc__page{n}", path, n) for n in (1, 2, 3)]
+BOX = (100, 200, 300, 400)
 
-    @staticmethod
-    def _answer(box=(100, 200, 300, 400), caption="Fig. 1.\nA  plot", turn=0, pages=(), zooms=(), rows=()):
-        return json.dumps({
-            "turn": turn,
-            "items": [{
-                "kind": "table" if rows else "figure", "box": box, "caption": caption,
-                "caption_box": [], "number": "1", "continued": False,
-                "rows": list(rows), "notes": "",
-            }],
-            "pages": list(pages),
-            "zooms": [{"box": box, "turn": turn} for box, turn in zooms],
-        })
 
-    @staticmethod
-    def _image(block: dict) -> pymupdf.Pixmap:
-        return pymupdf.Pixmap(base64.b64decode(block["source"]["data"]))
+def _item(kind="figure", box=BOX, caption="Fig. 1.\nA  plot", rows=None, continued=False) -> dict:
+    """Return an item of an answer, with cells if you pass rows."""
+    item = {
+        "kind": kind, "box": list(box), "caption": caption, "caption_box": [],
+        "number": "1", "continued": continued,
+    }
+    return item if rows is None else {**item, "rows": rows, "notes": ""}
 
-    def _ask(self, specs, *answers):
-        """Return the items read, and the requests of each round after the first.
 
-        Pass one answer for each round, or None for a round without answers.
-        """
-        api = _make_api()
-        rounds = []
+def _answer(*items, turn=None, pages=(), zooms=()) -> str:
+    """Return an answer. Pass turn for an answer of the first stage."""
+    answer = {
+        "items": list(items or [_item()]),
+        "pages": list(pages),
+        "zooms": [{"box": list(box), "turn": zoom_turn} for box, zoom_turn in zooms],
+    }
+    return json.dumps(answer if turn is None else {"turn": turn, **answer})
 
-        def submit(requests):
-            rounds.append(list(requests))
-            answer = answers[len(rounds) - 1] if len(rounds) <= len(answers) else None
-            return {r["custom_id"]: answer for r in rounds[-1]} if answer else {}
 
-        with patch.object(api, "_submit_and_poll", submit):
-            return api.read_pages_batch(specs), rounds[1:]
+def _image(block: dict) -> pymupdf.Pixmap:
+    return pymupdf.Pixmap(base64.b64decode(block["source"]["data"]))
 
+
+def _extra(request: dict) -> list[dict]:
+    """Return the content of the last user message of a request."""
+    return request["params"]["messages"][-1]["content"]
+
+
+def _ask(specs, *answers):
+    """Return the items read, and the requests of each round after the first.
+
+    Pass one answer for each round, or None for a round without answers. The rounds after
+    the answers you pass get no answer.
+    """
+    api = _make_api()
+    rounds = []
+
+    def submit(requests):
+        rounds.append(list(requests))
+        answer = answers[len(rounds) - 1] if len(rounds) <= len(answers) else None
+        return {r["custom_id"]: answer for r in rounds[-1]} if answer else {}
+
+    with patch.object(api, "_submit_and_poll", submit):
+        return api.read_pages_batch(specs), rounds[1:]
+
+
+@pytest.fixture
+def specs(tmp_path):
+    path = tmp_path / "paper.pdf"
+    with pymupdf.open() as doc:
+        for n in range(3):
+            doc.new_page(width=600, height=800).insert_text((100, 100), f"Words on page {n + 1}")
+        doc.save(str(path))
+    return [PageSpec(f"doc__page{n}", path, n) for n in (1, 2, 3)]
+
+
+class TestLocating:
     def test_boxes_are_returned_in_page_coordinates(self, specs):
         api = _make_api()
 
         def submit(requests):
             answers = {}
             for request in requests:
-                [image, _text] = request["params"]["messages"][0]["content"]
-                pixmap = self._image(image)
-                answers[request["custom_id"]] = self._answer((0, 0, pixmap.width, pixmap.height))
+                pixmap = _image(request["params"]["messages"][0]["content"][0])
+                answers[request["custom_id"]] = _answer(_item(box=(0, 0, pixmap.width, pixmap.height)))
             return answers
 
         with patch.object(api, "_submit_and_poll", submit):
@@ -219,18 +235,11 @@ class TestReadPages:
             assert item.caption_bbox is None
 
     def test_page_is_sent_with_its_number_and_stored_text(self, specs):
-        _read, [again] = self._ask(specs[1:2], None, self._answer())
+        _read, [again, *_] = _ask(specs[1:2], None, _answer(turn=0))
 
         text = again[0]["params"]["messages"][0]["content"][1]["text"]
         assert "page 2 of 3" in text
         assert "Words on page 2" in text
-
-    def test_cells_of_a_table_are_returned_as_given(self, specs):
-        rows = [["Group", "Mean"], ["Totals", ""], ["A", "\u22120.5"]]
-        [[table]], _ = self._ask(specs[:1], self._answer(rows=rows))
-
-        assert table.kind == "table"
-        assert table.rows == rows
 
     def test_only_a_failed_page_is_sent_again(self, specs):
         api = _make_api()
@@ -241,27 +250,39 @@ class TestReadPages:
             sent.append([r["custom_id"] for r in requests])
             # Answer the later pages only when they are sent again.
             return {
-                r["custom_id"]: self._answer() if i == 0 else "not JSON"
+                r["custom_id"]: _answer(turn=0) if i == 0 else "not JSON"
                 for i, r in enumerate(requests)
             }
 
         with patch.object(api, "_submit_and_poll", submit):
             read = api.read_pages_batch(specs[:2])
 
-        assert [len(ids) for ids in sent] == [2, 1]
+        assert [len(ids) for ids in sent[:2]] == [2, 1]
         assert all(read)
 
     def test_page_that_always_fails_is_none(self, specs):
-        read, _ = self._ask(specs, None)
+        read, _ = _ask(specs, None)
 
         assert read == [None, None, None]
 
-    def test_clear_page_gets_one_turn(self, specs):
-        _read, later_rounds = self._ask(specs, self._answer())
 
-        assert later_rounds == []
+class TestReading:
+    def test_every_page_gets_a_second_look(self, specs):
+        read, [second] = _ask(specs, _answer(turn=0), _answer(_item(caption="Fig. 1. Better")))
 
-    def test_each_table_is_sent_enlarged_for_a_second_answer(self, tmp_path):
+        assert len(second) == 3
+        assert [[i.caption for i in items] for items in read] == [["Fig. 1. Better"]] * 3
+        for request in second:
+            question, answer, extra = request["params"]["messages"]
+            assert (question["role"], answer["role"], extra["role"]) == ("user", "assistant", "user")
+            assert answer["content"] == _answer(turn=0)
+
+    def test_first_answer_is_kept_if_the_second_look_fails(self, specs):
+        read, _ = _ask(specs[:1], _answer(turn=0), None)
+
+        assert [[i.caption for i in items] for items in read] == [["Fig. 1. A plot"]]
+
+    def test_each_table_is_sent_enlarged_and_its_cells_are_returned(self, tmp_path):
         path = tmp_path / "tables.pdf"
         wide, tall = pymupdf.Rect(100, 100, 500, 200), pymupdf.Rect(100, 400, 200, 700)
         with pymupdf.open() as doc:
@@ -271,71 +292,90 @@ class TestReadPages:
             doc.save(str(path))
         api = _make_api()
         rounds = []
-
-        def item(rect, rows):
-            box = [round(v * self._scale) for v in rect]
-            return {"kind": "table", "box": box, "caption": "", "caption_box": [], "number": "",
-                    "continued": False, "rows": rows, "notes": ""}
+        rows = [["Group", "Mean"], ["Totals", ""], ["A", "\u22120.5"]]
 
         def submit(requests):
             [request] = requests
             rounds.append(request)
-            first = self._image(request["params"]["messages"][0]["content"][0])
-            self._scale = first.width / 600
-            rows = [["draft"]] if len(rounds) == 1 else [["checked"]]
-            answer = {"turn": 0, "items": [item(wide, rows), item(tall, rows)], "pages": [], "zooms": []}
-            return {request["custom_id"]: json.dumps(answer)}
+            scale = _image(request["params"]["messages"][0]["content"][0]).width / 600
+            boxes = [[round(v * scale) for v in rect] for rect in (wide, tall)]
+            if len(rounds) == 1:
+                answer = _answer(*(_item("table", box, "Table 1. A") for box in boxes), turn=0)
+            else:
+                answer = _answer(*(_item("table", box, "Table 1. A", rows) for box in boxes))
+            return {request["custom_id"]: answer}
 
         with patch.object(api, "_submit_and_poll", submit):
             [tables] = api.read_pages_batch([PageSpec("doc__page1", path, 1)])
 
         assert len(rounds) == 2
-        assert [t.rows for t in tables] == [[["checked"]]] * 2
-        extra = rounds[1]["params"]["messages"][2]["content"]
+        assert [t.rows for t in tables] == [rows, rows]
+        extra = _extra(rounds[1])
         assert [c["type"] for c in extra] == ["text", "image", "text", "image", "text"]
-        first, second = self._image(extra[1]), self._image(extra[3])
+        first, second = _image(extra[1]), _image(extra[3])
         assert first.width > first.height and second.height > second.width
-        # Expect each crop to be mostly its dark table, at a higher resolution than the page.
-        assert first.width > wide.width * self._scale
+        # Expect each image to show its dark table, at a higher resolution than the page.
+        assert first.width > 2 * wide.width
         assert first.pixel(first.width // 2, first.height // 2)[0] < 128
 
-    def test_first_copy_of_a_table_is_kept_if_the_second_answer_fails(self, specs):
-        rows = [["Group", "Mean"]]
-        [[table]], later_rounds = self._ask(specs[:1], self._answer(rows=rows), None)
+    def test_table_added_in_the_second_look_is_sent_enlarged_before_its_cells_count(self, specs):
+        table = dict(kind="table", box=(100, 500, 300, 700), caption="Table 1. Late")
+        read, [_second, third] = _ask(
+            specs[:1],
+            _answer(turn=0),
+            _answer(_item(), _item(**table, rows=[["from the page"]])),
+            _answer(_item(), _item(**table, rows=[["from the enlarged image"]])),
+        )
 
-        assert later_rounds
-        assert table.rows == rows
+        assert [c["type"] for c in _extra(third[0])] == ["text", "image", "text"]
+        assert read[0][1].rows == [["from the enlarged image"]]
+
+    def test_table_keeps_no_cells_if_the_model_never_sees_it_enlarged(self, specs):
+        table = dict(kind="table", box=(100, 500, 300, 700), caption="Table 1. Late")
+        read, _ = _ask(specs[:1], _answer(turn=0), _answer(_item(), _item(**table, rows=[["from the page"]])))
+
+        assert read[0][1].rows == []
+
+    @pytest.mark.parametrize("caption, continued, page, has_previous_page", [
+        ("", False, 2, True),
+        ("Table 2 (continued)", True, 2, True),
+        ("Table 2. Results", False, 2, False),
+        ("", False, 1, False),
+    ])
+    def test_previous_page_is_sent_for_a_table_that_could_continue_it(
+        self, specs, caption, continued, page, has_previous_page,
+    ):
+        located = _answer(_item("table", caption=caption, continued=continued), turn=0)
+        _read, [second, *_] = _ask(specs[page - 1:page], located)
+
+        texts = [c["text"] for c in _extra(second[0]) if c["type"] == "text"]
+        assert any("previous page" in text for text in texts) == has_previous_page
 
     def test_other_pages_are_sent_when_asked_for(self, specs):
-        first = self._answer(pages=[1, 2, 3, 9])
-        read, [requests] = self._ask(specs[1:2], first, self._answer(caption="Fig. 1. Better"))
+        _read, [second, *_] = _ask(specs[1:2], _answer(turn=0, pages=[1, 2, 3, 9]))
 
-        assert [[i.caption for i in items] for items in read] == [["Fig. 1. Better"]]
-        question, answer, extra = requests[0]["params"]["messages"]
-        assert (question["role"], answer["role"], extra["role"]) == ("user", "assistant", "user")
-        assert answer["content"] == first
         # Expect pages 1 and 3 because the model has page 2 and the document has no page 9.
-        assert [c["type"] for c in extra["content"]] == ["text", "image", "text", "image", "text"]
-        assert ("Page 1" in extra["content"][0]["text"], "Page 3" in extra["content"][2]["text"]) == (True, True)
+        extra = _extra(second[0])
+        assert [c["type"] for c in extra] == ["text", "image", "text", "image", "text"]
+        assert ("Page 1" in extra[0]["text"], "Page 3" in extra[2]["text"]) == (True, True)
 
     def test_enlarged_area_has_a_higher_resolution(self, specs):
         box = (100, 200, 500, 400)
-        _read, [requests] = self._ask(specs[:1], self._answer(zooms=[(box, 0)]), self._answer())
+        _read, [second, *_] = _ask(specs[:1], _answer(turn=0, zooms=[(box, 0)]))
 
-        pixmap = self._image(requests[0]["params"]["messages"][2]["content"][1])
+        pixmap = _image(_extra(second[0])[1])
         assert pixmap.width > box[2] - box[0]
         assert pixmap.width / pixmap.height == pytest.approx(2, rel=0.05)
 
     def test_enlarged_area_is_turned_as_asked(self, specs):
         box = (100, 200, 500, 400)
-        _read, [requests] = self._ask(specs[:1], self._answer(zooms=[(box, 90)]), self._answer())
+        _read, [second, *_] = _ask(specs[:1], _answer(turn=0, zooms=[(box, 90)]))
 
-        pixmap = self._image(requests[0]["params"]["messages"][2]["content"][1])
+        pixmap = _image(_extra(second[0])[1])
         assert pixmap.height / pixmap.width == pytest.approx(2, rel=0.05)
 
     def test_model_gets_another_turn_each_time_it_asks_until_the_last(self, specs):
-        asking = self._answer(pages=[2])
-        _read, later_rounds = self._ask(specs[:1], *[asking] * 10)
+        _read, later_rounds = _ask(specs[:1], _answer(turn=0), *[_answer(pages=[2])] * 10)
 
         n_messages = [len(requests[0]["params"]["messages"]) for requests in later_rounds]
         assert n_messages == list(range(3, 3 + 2 * len(later_rounds), 2))
@@ -343,11 +383,8 @@ class TestReadPages:
         notices = [m["content"][-1]["text"] for m in later_rounds[-1][0]["params"]["messages"][2::2]]
         assert ["last turn" in notice for notice in notices] == [False] * (len(notices) - 1) + [True]
 
-    def test_earlier_answer_is_kept_if_a_later_turn_fails(self, specs):
-        read, _ = self._ask(specs[:1], self._answer(pages=[2]), None)
 
-        assert [[i.caption for i in items] for items in read] == [["Fig. 1. A plot"]]
-
+class TestSidewaysPages:
     def test_sideways_page_is_sent_again_turned(self, tmp_path):
         path = tmp_path / "sideways.pdf"
         mark = pymupdf.Rect(100, 300, 160, 340)
@@ -359,10 +396,10 @@ class TestReadPages:
 
         def submit(requests):
             [request] = requests
-            image = self._image(request["params"]["messages"][0]["content"][0])
+            image = _image(request["params"]["messages"][0]["content"][0])
             images.append(image)
             if len(images) == 1:
-                return {request["custom_id"]: self._answer(turn=90)}
+                return {request["custom_id"]: _answer(turn=90)}
             # Answer with the box around the dark pixels of the turned image.
             dark = [
                 (x, y) for x in range(0, image.width, 2) for y in range(0, image.height, 2)
@@ -370,33 +407,32 @@ class TestReadPages:
             ]
             xs, ys = zip(*dark)
             box = (min(xs), min(ys), max(xs) + 1, max(ys) + 1)
-            return {request["custom_id"]: self._answer(box)}
+            return {request["custom_id"]: _answer(_item(box=box), turn=0)}
 
         with patch.object(api, "_submit_and_poll", submit):
             [[item]] = api.read_pages_batch([PageSpec("doc__page1", path, 1)])
 
-        upright, turned = images
-        assert len(images) == 2
+        upright, turned = images[:2]
         assert (turned.width > turned.height) and (upright.height > upright.width)
         assert item.bbox == pytest.approx(tuple(mark), abs=3)
 
     def test_page_is_turned_again_until_the_model_reports_it_upright(self, specs):
-        _read, later_rounds = self._ask(
-            specs[:1], self._answer(turn=270), self._answer(turn=180), self._answer(caption="Fig. 1. Upright"),
+        _read, later_rounds = _ask(
+            specs[:1], _answer(turn=270), _answer(turn=180), _answer(turn=0), _answer(),
         )
 
         # Expect a turn of 270 and then of 270 + 180, which the request IDs name.
-        ids = [requests[0]["custom_id"] for requests in later_rounds]
-        assert [i.rsplit("__", 1)[1] for i in ids] == ["turn1r270", "turn1r90"]
+        ids = [requests[0]["custom_id"].rsplit("__", 1)[1] for requests in later_rounds]
+        assert ids == ["turn1r270", "turn1r90", "turn2r90"]
 
     def test_page_is_not_turned_for_ever(self, specs):
-        read, later_rounds = self._ask(specs[:1], *[self._answer(turn=90)] * 20)
+        read, later_rounds = _ask(specs[:1], *[_answer(turn=90)] * 20)
 
-        assert len(later_rounds) < 6
+        assert len(later_rounds) < 9
         assert read[0]
 
     def test_first_answer_is_kept_if_the_turned_page_fails(self, specs):
-        read, turned_rounds = self._ask(specs[:1], self._answer(turn=270), None)
+        read, turned_rounds = _ask(specs[:1], _answer(turn=270), None)
 
         assert turned_rounds
         assert [[i.caption for i in items] for items in read] == [["Fig. 1. A plot"]]

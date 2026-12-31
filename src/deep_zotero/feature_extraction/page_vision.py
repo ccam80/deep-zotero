@@ -22,10 +22,12 @@ _TABLE_MARGIN = 8.0
 # We render no finer than this because a page has no more detail to show.
 _MAX_DPI = 600
 
-PAGE_SYSTEM = """You read the figures and tables on one page of a document.
+PAGE_SYSTEM = """You read the figures and tables on one page of a document, in two stages.
 
 You get an image of the page, and the text that the PDF file stores for the page. The stored \
-text can be missing, out of order or wrong. Where it differs from the image, follow the image.
+text can be missing, out of order or wrong. Where it differs from an image, follow the image.
+
+Stage 1: locate.
 
 First give turn, the clockwise degrees by which to turn the image you see so that its figures \
 and tables are upright. For most pages this is 0. If it is not 0, you get the page again, \
@@ -33,28 +35,39 @@ turned. If that image is still not upright, give the turn it needs.
 
 Return every figure and every table on the page. For each one give:
 - kind: "figure" or "table".
-- box: the box around the whole figure or table, with all of its panels, labels and notes.
+- box: the box around the whole figure or table, with all of its panels, headings, labels \
+and notes.
 - caption: its full caption or title as printed, starting with its label, or "" if it has none.
 - caption_box: the box around its caption, or [] if it has none.
 - number: its number as printed in the caption, such as "4", "II" or "A1", or "" if it has none.
 - continued: true if it is a later part of a table that began on an earlier page.
-- rows: for a table, a copy of the table, cell for cell. For a figure, [].
-- notes: for a table, the notes printed under it, or "".
+
+Give each box as [x1, y1, x2, y2] in pixels of the page image.
+
+Stage 2: read.
+
+You get each table of your answer again, enlarged. For a table that could be a later part of \
+a table on the previous page, you also get that page.
+
+Look at the page once more and correct your first answer. Add any figure or table that it \
+lacks, and settle whether each table is a continued part. For a continued part, give the \
+caption and number of the table it continues if you can see them.
+
+Then give for each table:
+- rows: a copy of the table, cell for cell, read from its enlarged image.
+- notes: the notes printed under it, or "".
+For a figure, give [] and "". For a table that you have not yet seen enlarged, give [] and "" \
+too. You get it enlarged in another turn.
 
 Copy a table as a grid. Give one list for each printed row, from the top, with the heading \
 rows first. In each list give one string for each column, from the left, so that the cells of \
 a printed column have the same position in every row. Copy the text of each cell as printed. \
 Use "" for an empty cell. For a cell that spans several columns or rows, put its text in its \
 first position and "" in the others. Write in LaTeX what plain text cannot show, such as \
-superscripts and fractions. Do not add, move, merge, split or relabel anything.
+superscripts and fractions. Leave out no text of the table: all of it goes in a cell or in the \
+notes. Do not add, move, merge, split or relabel anything.
 
-Give each box as [x1, y1, x2, y2] in pixels of the page image.
-
-After your first answer you get each table of the page again, enlarged. Check your copy of \
-its cells against that image, character by character, and answer again.
-
-You can also ask to see more before you settle your answer. You then get another turn with \
-what you asked for:
+In either stage you can ask to see more. You then get another turn with what you asked for:
 - pages: the numbers of other pages of the document, for example to see where a table began \
 or where it goes on.
 - zooms: areas of this page to see enlarged, for example part of a large table whose small \
@@ -63,13 +76,16 @@ by which to turn the area so that its text is upright.
 Return [] for both if you need nothing more."""
 
 _BOX_SCHEMA = {"type": "array", "items": {"type": "integer"}}
-_ITEM_PROPERTIES = {
+_LOCATED_PROPERTIES = {
     "kind": {"type": "string", "enum": ["figure", "table"]},
     "box": _BOX_SCHEMA,
     "caption": {"type": "string"},
     "caption_box": _BOX_SCHEMA,
     "number": {"type": "string"},
     "continued": {"type": "boolean"},
+}
+_READ_PROPERTIES = {
+    **_LOCATED_PROPERTIES,
     "rows": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
     "notes": {"type": "string"},
 }
@@ -87,12 +103,19 @@ def _object(properties: dict) -> dict:
     }
 
 
-# Keep the items before the requests, so that the model reads the page before it asks for more.
-PAGE_SCHEMA = _object({
-    "turn": _TURN_SCHEMA,
-    "items": {"type": "array", "items": _object(_ITEM_PROPERTIES)},
+_REQUEST_PROPERTIES = {
     "pages": {"type": "array", "items": {"type": "integer"}},
     "zooms": {"type": "array", "items": _object(_ZOOM_PROPERTIES)},
+}
+# Keep the items before the requests, so that the model reads the page before it asks for more.
+LOCATE_SCHEMA = _object({
+    "turn": _TURN_SCHEMA,
+    "items": {"type": "array", "items": _object(_LOCATED_PROPERTIES)},
+    **_REQUEST_PROPERTIES,
+})
+READ_SCHEMA = _object({
+    "items": {"type": "array", "items": _object(_READ_PROPERTIES)},
+    **_REQUEST_PROPERTIES,
 })
 
 
@@ -162,9 +185,12 @@ class PageAnswer:
         return bool(self.pages or self.zooms)
 
     @property
-    def tables(self) -> list[PageItem]:
-        """Return the tables of the answer."""
-        return [item for item in self.items if item.kind == "table"]
+    def unread_tables(self) -> list[PageItem]:
+        """Return the tables of the answer that have no cells."""
+        return [
+            item for item in self.items
+            if item.kind == "table" and not any(cell for row in item.rows for cell in row)
+        ]
 
 
 def load_page(doc: pymupdf.Document, page_num: int) -> pymupdf.Page:
@@ -250,7 +276,7 @@ def parse_page_response(raw_text: str, view: PageView) -> PageAnswer | None:
     Parameters
     ----------
     raw_text : str
-        Answer that follows ``PAGE_SCHEMA``.
+        Answer that follows ``LOCATE_SCHEMA`` or ``READ_SCHEMA``.
     view : PageView
         View returned by ``render_page`` for the image that the model saw.
 
@@ -269,8 +295,8 @@ def parse_page_response(raw_text: str, view: PageView) -> PageAnswer | None:
                 caption_bbox=view.to_page(item["caption_box"]),
                 number=item["number"].strip(),
                 continued=item["continued"] and item["kind"] == "table",
-                rows=[[" ".join(cell.split()) for cell in row] for row in item["rows"]],
-                notes=" ".join(item["notes"].split()),
+                rows=[[" ".join(cell.split()) for cell in row] for row in item.get("rows", [])],
+                notes=" ".join(item.get("notes", "").split()),
             )
             for item in answer["items"]
         ]
@@ -279,7 +305,7 @@ def parse_page_response(raw_text: str, view: PageView) -> PageAnswer | None:
             for zoom in answer["zooms"]
         ]
         pages = [int(page_num) for page_num in answer["pages"]]
-        turn = int(answer["turn"])
+        turn = int(answer.get("turn", 0))
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         logger.warning("Could not parse a page response: %s", exc)
         return None
