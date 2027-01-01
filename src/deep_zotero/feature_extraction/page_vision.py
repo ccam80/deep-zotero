@@ -249,8 +249,8 @@ class PageAnswer(Answer):
         """Return the answer that keeps what two answers agree on and settles the rest.
 
         Keep the items that both answers have. Add the items of the settled answer. Keep an
-        item that only one answer has if the other items leave most of its box empty, so
-        that settling can redraw an item but cannot remove it.
+        item that only one answer has if the other items leave most of its box empty and none
+        of them has its caption, so that settling can redraw an item but cannot remove it.
 
         Parameters
         ----------
@@ -272,7 +272,12 @@ class PageAnswer(Answer):
         for item in [*theirs, *mine]:
             box = pymupdf.Rect(item.bbox)
             covered = sum(abs(box & pymupdf.Rect(kept.bbox)) for kept in agreed + added)
-            if covered < _MIN_COVERED_SHARE * abs(box):
+            # An item with the caption of a kept item is that item with another box.
+            is_redrawn = item.caption and any(
+                kept.kind == item.kind and _squeeze(kept.caption) == _squeeze(item.caption)
+                for kept in agreed + added
+            )
+            if covered < _MIN_COVERED_SHARE * abs(box) and not is_redrawn:
                 added.append(item)
         return PageAnswer(
             raw_text=settled.raw_text, pages=settled.pages, zooms=settled.zooms,
