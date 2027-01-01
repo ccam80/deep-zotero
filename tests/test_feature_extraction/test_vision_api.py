@@ -300,6 +300,19 @@ class TestLocating:
         # Expect no lone item, because the settled answer leaves it out, and the item of both answers once.
         assert [i.caption for i in read[0]] == ["Fig. 1. Both", "Table 1. Settled"]
 
+    def test_item_of_both_answers_is_kept_unless_the_settled_answer_has_one_in_its_place(self, specs):
+        left, right = (100, 200, 300, 400), (350, 200, 550, 400)
+        answers = _by_role(
+            a=_located(_item(caption="", box=left), _item(caption="", box=right)),
+            b=_located(_item(caption="Fig. 1. Left", box=left), _item(caption="Fig. 2. Right", box=right)),
+            settle=_located(_item(caption="Fig. 2. Redrawn", box=(350, 200, 550, 500))),
+        )
+
+        read, _ = _read(specs[:1], answers)
+
+        # Expect the left item with the caption of the second answer.
+        assert sorted(i.caption for i in read[0]) == ["Fig. 1. Left", "Fig. 2. Redrawn"]
+
     def test_settled_item_keeps_the_caption_on_which_both_answers_agree(self, specs):
         answers = _by_role(
             a=_located({**_item(caption="Fig. 1. Same"), "number": "1"}),

@@ -246,7 +246,9 @@ class PageAnswer(Answer):
         """Return the answer that keeps what two answers agree on and settles the rest.
 
         Keep the items that both answers have. Add the items of the settled answer, each with
-        the caption, number and continued mark on which the two answers agree for it.
+        the caption, number and continued mark on which the two answers agree for it. Keep an
+        item that both answers have in one box if the settled answer has no item of its kind
+        there, with the caption and number of the second answer.
 
         Parameters
         ----------
@@ -265,6 +267,17 @@ class PageAnswer(Answer):
             _keep_agreed_fields(item, mine, theirs) for item in settled.items
             if not any(_is_same_box(item.bbox, kept.bbox) for kept in agreed)
         ]
+        # We keep these items because both answers found them and differ only on their description.
+        for item in theirs:
+            is_in_both = any(
+                o.kind == item.kind and _is_same_box(o.bbox, item.bbox) for o in mine
+            )
+            is_settled = any(
+                new.kind == item.kind and abs(pymupdf.Rect(new.bbox) & pymupdf.Rect(item.bbox)) > 0
+                for new in added
+            )
+            if is_in_both and not is_settled:
+                added.append(item)
         return PageAnswer(
             raw_text=settled.raw_text, pages=settled.pages, zooms=settled.zooms,
             items=agreed + added, turn=self.turn,
