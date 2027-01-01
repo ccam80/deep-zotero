@@ -306,6 +306,17 @@ class TestLocating:
         # because the settled item has its caption.
         assert [i.caption for i in read[0]] == ["Fig. 1. Both", "Table 1. Settled", ""]
 
+    def test_settled_item_keeps_the_caption_on_which_both_answers_agree(self, specs):
+        answers = _by_role(
+            a=_located({**_item(caption="Fig. 1. Same"), "number": "1"}),
+            b=_located({**_item(caption="Fig. 1. Same"), "number": "I"}),
+            settle=_located({**_item(caption=""), "number": "2"}),
+        )
+
+        read, _ = _read(specs[:1], answers)
+
+        assert [(i.caption, i.number) for i in read[0]] == [("Fig. 1. Same", "2")]
+
     def test_item_without_a_usable_box_is_left_out(self, specs):
         read, _ = _read(specs[:1], lambda request: _located(_item(box=()), _item()))
 

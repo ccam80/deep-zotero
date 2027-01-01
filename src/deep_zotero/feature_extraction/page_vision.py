@@ -248,7 +248,8 @@ class PageAnswer(Answer):
     def settle(self, other: PageAnswer, settled: PageAnswer) -> PageAnswer:
         """Return the answer that keeps what two answers agree on and settles the rest.
 
-        Keep the items that both answers have. Add the items of the settled answer. Keep an
+        Keep the items that both answers have. Add the items of the settled answer, each with
+        the caption, number and continued mark on which the two answers agree for it. Keep an
         item that only one answer has if the other items leave most of its box empty and none
         of them has its caption, so that settling can redraw an item but cannot remove it.
 
@@ -266,7 +267,7 @@ class PageAnswer(Answer):
         """
         agreed, mine, theirs = self.split(other)
         added = [
-            item for item in settled.items
+            _keep_agreed_fields(item, mine, theirs) for item in settled.items
             if not any(_is_same_box(item.bbox, kept.bbox) for kept in agreed)
         ]
         for item in [*theirs, *mine]:
@@ -336,6 +337,39 @@ def _is_same_box(a: tuple[float, float, float, float], b: tuple[float, float, fl
         large - small <= _MAX_BOX_DIFFERENCE * large
         and abs(first & second) >= (1 - _MAX_BOX_DIFFERENCE) * small
     )
+
+
+def _keep_agreed_fields(item: PageItem, mine: list[PageItem], theirs: list[PageItem]) -> PageItem:
+    """Return a settled item with the fields on which two answers agree for it.
+
+    Parameters
+    ----------
+    item : PageItem
+        Item of the settled answer.
+    mine, theirs : list of PageItem
+        Items that only the first and only the second answer have.
+
+    Returns
+    -------
+    PageItem
+        The item, with the caption and its box, the number and the continued mark taken from
+        the two answers where both have an item of its kind in its box and give the same value.
+    """
+    def twin(items: list[PageItem]) -> PageItem | None:
+        return next(
+            (i for i in items if i.kind == item.kind and _is_same_box(i.bbox, item.bbox)), None,
+        )
+
+    first, second = twin(mine), twin(theirs)
+    if first is None or second is None:
+        return item
+    if _squeeze(first.caption) == _squeeze(second.caption):
+        item.caption, item.caption_bbox = first.caption, first.caption_bbox
+    if first.number == second.number:
+        item.number = first.number
+    if first.continued == second.continued:
+        item.continued = first.continued
+    return item
 
 
 def _is_same_item(a: PageItem, b: PageItem) -> bool:
