@@ -290,21 +290,15 @@ class TestLocating:
         one = _item("table", (100, 600, 300, 700), "Table 1. One")
         other = _item("table", (100, 600, 300, 800), "Table 1. Other")
         lone = _item(caption="", box=(400, 100, 500, 200))
-        merged = _item("table", (100, 200, 300, 760), "Table 1. Merged")
         redrawn = _item("table", (100, 600, 300, 760), "Table 1. Settled")
-        moved = _item("table", (400, 600, 500, 700), "Table 1. Settled")
-        answers = _by_role(
-            a=_located(both, one, lone, moved), b=_located(both, other, merged), settle=_located(redrawn),
-        )
+        answers = _by_role(a=_located(both, one, lone), b=_located(both, other), settle=_located(redrawn, both))
 
         read, [_first, second, *_reading] = _read(specs[:1], answers)
 
         text = _texts(second[0])
         assert text.index("Fig. 1. Both") < text.index("Only answer A") < text.index("Table 1. One")
-        # Expect the lone item too, because nothing is in its place. Expect no merged item,
-        # because the item of both answers and the settled item cover it, and no moved item,
-        # because the settled item has its caption.
-        assert [i.caption for i in read[0]] == ["Fig. 1. Both", "Table 1. Settled", ""]
+        # Expect no lone item, because the settled answer leaves it out, and the item of both answers once.
+        assert [i.caption for i in read[0]] == ["Fig. 1. Both", "Table 1. Settled"]
 
     def test_settled_item_keeps_the_caption_on_which_both_answers_agree(self, specs):
         answers = _by_role(

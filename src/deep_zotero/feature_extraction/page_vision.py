@@ -23,9 +23,6 @@ _MAX_DPI = 600
 # at most this share of the smaller box lies outside the other.
 _MAX_BOX_DIFFERENCE = 0.1
 
-# We keep an item that only one answer has when the other items cover less than this
-# share of its box.
-_MIN_COVERED_SHARE = 0.5
 
 PAGE_SYSTEM = """You read the figures and tables of a document, one page at a time. The work has \
 two stages, and each request says which stage it is.
@@ -249,9 +246,7 @@ class PageAnswer(Answer):
         """Return the answer that keeps what two answers agree on and settles the rest.
 
         Keep the items that both answers have. Add the items of the settled answer, each with
-        the caption, number and continued mark on which the two answers agree for it. Keep an
-        item that only one answer has if the other items leave most of its box empty and none
-        of them has its caption, so that settling can redraw an item but cannot remove it.
+        the caption, number and continued mark on which the two answers agree for it.
 
         Parameters
         ----------
@@ -270,16 +265,6 @@ class PageAnswer(Answer):
             _keep_agreed_fields(item, mine, theirs) for item in settled.items
             if not any(_is_same_box(item.bbox, kept.bbox) for kept in agreed)
         ]
-        for item in [*theirs, *mine]:
-            box = pymupdf.Rect(item.bbox)
-            covered = sum(abs(box & pymupdf.Rect(kept.bbox)) for kept in agreed + added)
-            # An item with the caption of a kept item is that item with another box.
-            is_redrawn = item.caption and any(
-                kept.kind == item.kind and _squeeze(kept.caption) == _squeeze(item.caption)
-                for kept in agreed + added
-            )
-            if covered < _MIN_COVERED_SHARE * abs(box) and not is_redrawn:
-                added.append(item)
         return PageAnswer(
             raw_text=settled.raw_text, pages=settled.pages, zooms=settled.zooms,
             items=agreed + added, turn=self.turn,
