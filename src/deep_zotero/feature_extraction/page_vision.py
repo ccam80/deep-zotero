@@ -64,10 +64,11 @@ Copy the table as a grid. Give one list for each printed row, from the top, with
 rows first. In each list give one string for each column, from the left, so that the cells of \
 a printed column have the same position in every row. Copy the text of each cell as printed. \
 Use "" for an empty cell. For a cell that spans several columns or rows, put its text in its \
-first position and "" in the others. Write a cell that has any mathematical content entirely \
-in LaTeX, without $ signs. A cell that holds only a number stays plain text, and a plus or \
-minus sign does not make it mathematical. In the notes, write mathematical content in LaTeX \
-between $ signs. Leave out no text of the table: all of it goes in a cell or in the notes. Do \
+first position and "" in the others. Write a cell that holds only mathematics in LaTeX, \
+without $ signs. In a cell that mixes words and mathematics, keep the words as plain text and \
+write each piece of mathematics in LaTeX between $ signs. A cell that holds only a number \
+stays plain text, and a plus or minus sign does not make it mathematical. In the notes, write \
+mathematical content in LaTeX between $ signs. Leave out no text of the table: all of it goes in a cell or in the notes. Do \
 not add, move, merge, split or relabel anything.
 
 Settling a difference.
