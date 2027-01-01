@@ -454,17 +454,18 @@ def parse_page_response(raw_text: str, view: PageView) -> PageAnswer | None:
         answer = json.loads(raw_text)
         boxes = [view.to_page(item["box"]) for item in answer["items"]]
         if None in boxes:
-            logger.warning("An item has no usable box, so it gets the box of the whole page")
+            logger.warning("Left out %d items without a usable box", boxes.count(None))
         items = [
             PageItem(
                 kind=item["kind"],
-                bbox=box or view.rect,
+                bbox=box,
                 caption=" ".join(item["caption"].split()),
                 caption_bbox=view.to_page(item["caption_box"]),
                 number=item["number"].strip(),
                 continued=item["continued"] and item["kind"] == "table",
             )
             for item, box in zip(answer["items"], boxes)
+            if box is not None
         ]
         return PageAnswer(
             raw_text=raw_text,

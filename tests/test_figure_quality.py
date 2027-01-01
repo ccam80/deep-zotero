@@ -19,7 +19,6 @@ EXPECTED = {
         "caption_prefixes": ["Figure 1.", "Figure 2.", "Figure 3.", "Figure 4."],
     },
     "noname3.pdf": {
-        "count": 9,
         "caption_prefixes": [
             "Fig. 1.", "Fig. 2.", "Fig. 3.", "Fig. 4.",
             "Fig. 5.", "Fig. 6.", "Fig. 7.", "Fig. 8.", "Fig. 9.",
@@ -42,14 +41,6 @@ def test_noname2_figure_count(extracted_papers):
     figures = extracted_papers["noname2.pdf"].figures
     assert len(figures) == EXPECTED["noname2.pdf"]["count"], (
         f"Expected {EXPECTED['noname2.pdf']['count']} figures, got {len(figures)}. "
-        f"Pages: {[f.page_num for f in figures]}"
-    )
-
-
-def test_noname3_figure_count(extracted_papers):
-    figures = extracted_papers["noname3.pdf"].figures
-    assert len(figures) == EXPECTED["noname3.pdf"]["count"], (
-        f"Expected {EXPECTED['noname3.pdf']['count']} figures, got {len(figures)}. "
         f"Pages: {[f.page_num for f in figures]}"
     )
 

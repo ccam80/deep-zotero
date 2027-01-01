@@ -306,10 +306,10 @@ class TestLocating:
         # because the settled item has its caption.
         assert [i.caption for i in read[0]] == ["Fig. 1. Both", "Table 1. Settled", ""]
 
-    def test_item_without_a_usable_box_has_the_box_of_the_page(self, specs):
-        read, _ = _read(specs[:1], lambda request: _located(_item(box=())))
+    def test_item_without_a_usable_box_is_left_out(self, specs):
+        read, _ = _read(specs[:1], lambda request: _located(_item(box=()), _item()))
 
-        assert read[0][0].bbox == pytest.approx((0, 0, 600, 800))
+        assert len(read[0]) == 1
 
     def test_second_answer_is_kept_if_the_model_settles_nothing(self, specs):
         answers = _by_role(a=_located(_item(caption="Fig. 1. One")), b=_located(_item(caption="Fig. 1. Other")))
