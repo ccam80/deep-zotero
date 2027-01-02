@@ -89,6 +89,9 @@ _CACHED = {"type": "ephemeral"}
 # We add this many points around a table and its caption, so that text beside the box is in the image.
 _TABLE_MARGIN = 48.0
 
+# We locate at this effort because the model asks for neighbouring pages at no lower one.
+_LOCATE_EFFORT = "high"
+
 # Last line of each of the two requests that ask the same question.
 _READINGS = {"a": "This is reading 1 of 2.", "b": "This is reading 2 of 2."}
 
@@ -502,7 +505,10 @@ class VisionAPI:
                         "max_tokens": _MAX_TOKENS,
                         # Cache the instructions because every request starts with them.
                         "system": [{"type": "text", "text": PAGE_SYSTEM, "cache_control": _CACHED}],
-                        "output_config": {"format": {"type": "json_schema", "schema": job.schema}},
+                        "output_config": {
+                            "format": {"type": "json_schema", "schema": job.schema},
+                            **({"effort": _LOCATE_EFFORT} if job.table is None else {}),
+                        },
                         "messages": messages,
                     },
                 }
@@ -582,8 +588,8 @@ class VisionAPI:
             for zoom in answer.zooms[:_MAX_ZOOMS]:
                 add(f"The area {zoom.pixel_box} of the page image, enlarged:", render_zoom(page, zoom))
             about = "" if table is not None else (
-                f" Your answer is about page {spec.page_num}: return its figures and tables, with "
-                f"each box in pixels of the image of page {spec.page_num}."
+                f" Your answer is about page {spec.page_num}: return the figures and tables of "
+                f"page {spec.page_num}, and give box in pixels of the image of page {spec.page_num}."
             )
             add(
                 "These are the images you asked for. Give your whole answer again, corrected "
