@@ -5,10 +5,10 @@ Semantic search over a Zotero library. PDFs are extracted (text, tables, figures
 ## What it extracts
 
 - **Text** — section-aware chunks with overlap, classified by document section (abstract, methods, results, etc.)
-- **Tables** — transcribed to structured markdown (headers, rows, footnotes). In the page text you find an extracted table's caption instead of its cells. Install Tesseract to extract tables printed sideways on scanned pages.
-- **Figures** — saved as PNGs, searchable by caption text. Figures without a caption are left out.
+- **Tables** — copied cell for cell to markdown, with their captions and notes. You see heading rows and headings inside a table where they are printed. In the page text you find an extracted table's caption instead of its cells.
+- **Figures** — saved as PNGs, searchable by caption text. A figure without a caption is saved under a caption that names its page.
 
-The indexer sends an image of every page to Claude Haiku 5.5, which locates the figures and tables and reads their captions. If the model asks to see more of a page, the indexer sends it the neighbouring pages or an enlarged area. It then sends a close-up of each table to be transcribed. With vision disabled, or without an Anthropic key, you index text only.
+The indexer reads figures and tables with Claude Haiku 5.5 in two stages. In the first stage it sends an image of every page, at the highest resolution the model accepts, and the model returns the box, caption and number of each figure and table. In the second stage it sends each table enlarged, with its page, and the model copies the cells. For a table that could continue from the previous page, the model also sees that page. The indexer asks twice for every page and every table. It keeps what the two answers agree on. Where they differ, it shows the model those items or cells, and the model settles them. The page and the instructions are cached, so the second answer costs about a third of the first. The model can ask for other pages of the document and for enlarged areas of the page. A page that the model reports as sideways is sent again, turned upright. You find each later part of a continued table under the caption of its first part. With vision disabled, or without an Anthropic key, you index text only.
 
 ## Requirements
 
@@ -29,7 +29,7 @@ Requires [uv](https://docs.astral.sh/uv/) on `PATH`. The repo is its own marketp
 
 The server launches through `uvx`, which fetches the pinned `deep-zotero` wheel from PyPI and caches it.
 
-In the environment Claude Code starts from, set `DEEP_ZOTERO_DATA_DIR` (the Zotero data directory holding `zotero.sqlite` and `storage/`), `DEEP_ZOTERO_CHROMA_PATH` (where the index lives), `GEMINI_API_KEY` (embeddings) and `ANTHROPIC_API_KEY` (vision table extraction during indexing).
+In the environment Claude Code starts from, set `DEEP_ZOTERO_DATA_DIR` (the Zotero data directory holding `zotero.sqlite` and `storage/`), `DEEP_ZOTERO_CHROMA_PATH` (where the index lives), `GEMINI_API_KEY` (embeddings) and `ANTHROPIC_API_KEY` (figures and tables during indexing).
 
 Index the library once before searching: `deep-zotero-index -v`.
 
@@ -60,7 +60,7 @@ A config file takes precedence over the environment wherever both supply a setti
 Get a key at [aistudio.google.com/app/apikey](https://aistudio.google.com/app/apikey). Set it as `gemini_api_key` in config or `GEMINI_API_KEY` env var. If you don't want to use Gemini, set `"embedding_provider": "local"` to use ChromaDB's built-in all-MiniLM-L6-v2 model (no API key needed, lower quality).
 
 **Anthropic (required for figures and tables):**
-Get a key at [console.anthropic.com](https://console.anthropic.com/). Set it as `anthropic_api_key` in config or `ANTHROPIC_API_KEY` env var. Without this key, text is still indexed but **no figures or tables are extracted**. The indexer uses the Anthropic Batch API with Claude Haiku 5.5. Expect to pay about $0.36 per 1,000 pages, plus less than $0.01 per table.
+Get a key at [console.anthropic.com](https://console.anthropic.com/). Set it as `anthropic_api_key` in config or `ANTHROPIC_API_KEY` env var. Without this key, text is still indexed but **no figures or tables are extracted**. The indexer uses the Anthropic Batch API with Claude Haiku 5.5. Expect to pay about $0.85 per 1,000 pages, and about $2.30 per 1,000 pages where most pages have a table.
 
 To index text only:
 
@@ -158,7 +158,7 @@ For scanned-page OCR, `TESSDATA_PREFIX` (see [Requirements](#requirements)) must
 | Field | Default | Description |
 |---|---|---|
 | `vision_enabled` | `true` | Extract figures and tables during indexing. If `false`, index text only |
-| `vision_model` | `"claude-haiku-5-5"` | Anthropic model that locates figures and tables and transcribes tables. Use a model that accepts high-resolution images |
+| `vision_model` | `"claude-haiku-5-5"` | Anthropic model that reads the figures and tables from page images. Use a model that accepts high-resolution images |
 | `anthropic_api_key` | `null` | Falls back to `ANTHROPIC_API_KEY` env var |
 
 ### Reranking
@@ -364,9 +364,6 @@ temp ChromaDB, and asserts on extraction and retrieval quality. It writes
 ```bash
 .venv/Scripts/python.exe tests/stress_test_real_library.py
 ```
-
-`--vision-only` re-runs just the vision extraction against an existing
-`_stress_test_debug.db`, optionally narrowed to one paper with `--paper KEY`.
 
 ## Releasing
 

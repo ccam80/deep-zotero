@@ -421,7 +421,6 @@ def extract_document(
                 page.page_num: _find_text_boxes(chunk)
                 for page, chunk in zip(pages, page_chunks, strict=True)
             },
-            sideways={i + 1: region for i, region in sideways.items()},
         )
     else:
         completeness = _compute_completeness(sections, [], [], stats)
@@ -926,12 +925,16 @@ def _detect_garbled_spacing(text: str) -> tuple[bool, str]:
     return False, ""
 
 
+_LIGATURES = {"\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl", "\ufb03": "ffi", "\ufb04": "ffl"}
+
+
 def _normalize_ligatures(text: str | None) -> str | None:
     """Replace common ligature codepoints with their ASCII equivalents."""
     if not text:
         return text
-    from .feature_extraction.postprocessors.cell_cleaning import _normalize_ligatures as _impl
-    return _impl(text)
+    for ligature, letters in _LIGATURES.items():
+        text = text.replace(ligature, letters)
+    return text
 
 
 def _detect_interleaved_chars(
@@ -1082,7 +1085,7 @@ def _compute_completeness(
     stats : dict
         Page counts from ``_compute_stats``.
     tables_unread : int
-        Number of tables that were located but not transcribed.
+        Number of tables that were located but have no cells.
     failed_pages : int
         Number of pages without a vision answer.
 

@@ -7,44 +7,23 @@ import pymupdf
 import pytest
 
 from deep_zotero.feature_extraction.page_vision import PageItem
-from deep_zotero.feature_extraction.vision_extract import AgentResponse
 from deep_zotero.models import PendingVisionWork
 from deep_zotero.visuals import extract_visuals
 
 BOX = (100.0, 200.0, 300.0, 400.0)
 CAPTION_BOX = (100.0, 170.0, 300.0, 190.0)
-
-
-def _response(caption: str = "", **changes) -> AgentResponse:
-    fields = dict(
-        headers=["A", "B"], rows=[["1", "2"]], footnotes="", table_label=None, caption=caption,
-        is_incomplete=False, incomplete_reason="", raw_shape=(1, 2), parse_success=True,
-        raw_response="{}", recrop_needed=False, recrop_bbox_pct=None,
-    )
-    return AgentResponse(**{**fields, **changes})
-
-
-UNREADABLE = _response(headers=[], rows=[], parse_success=False)
-INCOMPLETE = _response(is_incomplete=True, rows=[["1", ""]])
-RECROP = _response(is_incomplete=True, recrop_needed=True, recrop_bbox_pct=[10, 10, 90, 90])
-NOT_A_TABLE = _response(headers=[], rows=[], is_table=False)
+ROWS = [["Group", "Mean"], ["A", "12.5"]]
 
 
 class FakeAPI:
-    """Stand-in for VisionAPI that answers from lists and keeps the table requests."""
+    """Stand-in for VisionAPI that answers from a list."""
 
-    def __init__(self, pages: list, tables: list[list[AgentResponse]] = ()):
+    def __init__(self, pages: list):
         self.pages = pages
-        self.tables = list(tables)
-        self.sent = []
 
-    def locate_items_batch(self, specs):
+    def read_pages_batch(self, specs):
         assert len(specs) == len(self.pages)
         return self.pages
-
-    def extract_tables_batch(self, specs):
-        self.sent.append(specs)
-        return self.tables.pop(0)
 
 
 @pytest.fixture
@@ -59,8 +38,10 @@ def pdf(tmp_path: Path) -> Path:
     return path
 
 
-def _table(caption: str = "Table 1. Results", number: str = "1", **fields) -> PageItem:
-    return PageItem("table", BOX, caption, CAPTION_BOX if caption else None, number, **fields)
+def _table(caption: str = "Table 1. Results", number: str = "1", rows=ROWS, **fields) -> PageItem:
+    return PageItem(
+        "table", BOX, caption, CAPTION_BOX if caption else None, number, rows=rows, **fields,
+    )
 
 
 def _extract(pdf: Path, api: FakeAPI, images_dir: Path | None = None):
@@ -68,14 +49,15 @@ def _extract(pdf: Path, api: FakeAPI, images_dir: Path | None = None):
 
 
 class TestFigures:
-    def test_captioned_figures_are_saved_and_the_others_left_out(self, pdf: Path, tmp_path: Path):
+    def test_figures_are_saved_with_or_without_a_caption(self, pdf: Path, tmp_path: Path):
         figure = PageItem("figure", BOX, "Fig. 1. Plot", None)
         photo = PageItem("figure", BOX, "", None)
 
         found = _extract(pdf, FakeAPI([[photo, figure], [figure, figure]]), tmp_path / "images")
 
-        assert [(f.page_num, f.figure_index) for f in found.figures] == [(1, 0), (2, 1), (2, 2)]
-        assert len({f.image_path for f in found.figures}) == 3
+        assert [(f.page_num, f.figure_index) for f in found.figures] == [(1, 0), (1, 1), (2, 2), (2, 3)]
+        assert all(f.caption for f in found.figures)
+        assert len({f.image_path for f in found.figures}) == 4
         assert all(f.image_path.stat().st_size for f in found.figures)
 
     def test_figure_box_has_a_margin_within_the_page(self, pdf: Path):
@@ -109,106 +91,93 @@ class TestFigures:
 
 
 class TestTables:
-    def test_crop_has_the_table_its_caption_and_its_text(self, pdf: Path):
-        api = FakeAPI([[_table()], []], [[_response("Table 1. Results")]])
+    def test_table_has_its_cells_as_given_and_a_box_with_its_caption(self, pdf: Path):
+        rows = [["Group", "Mean", "SD"], ["Totals", "", ""], ["A", "12.5", "0.3"]]
 
-        [table] = _extract(pdf, api).tables
+        [table] = _extract(pdf, FakeAPI([[_table(rows=rows, notes="SD: deviation")], []])).tables
 
-        [[spec]] = api.sent
-        assert pymupdf.Rect(spec.bbox).contains(pymupdf.Rect(BOX) | pymupdf.Rect(CAPTION_BOX))
-        assert "Mean 12.5" in spec.raw_text
-        assert table.bbox == spec.bbox
-        assert (table.headers, table.rows) == (["A", "B"], [["1", "2"]])
+        assert (table.headers, table.rows) == ([], rows)
+        assert table.footnotes == "SD: deviation"
+        assert (table.caption, table.number) == ("Table 1. Results", "1")
+        assert pymupdf.Rect(table.bbox).contains(pymupdf.Rect(BOX) | pymupdf.Rect(CAPTION_BOX))
 
-    @pytest.mark.parametrize("located, transcribed, expected", [
-        ("Table 1. Results", "Results", "Table 1. Results"),
-        ("", "Specifications", "Specifications"),
-    ])
-    def test_caption_from_the_page_comes_first(self, pdf: Path, located, transcribed, expected):
-        api = FakeAPI([[_table(located)], []], [[_response(transcribed)]])
+    def test_short_rows_are_filled_to_the_width_of_the_table(self, pdf: Path):
+        [table] = _extract(pdf, FakeAPI([[_table(rows=[["A", "B", "C"], ["1"]])], []])).tables
 
-        assert _extract(pdf, api).tables[0].caption == expected
+        assert table.rows == [["A", "B", "C"], ["1", "", ""]]
 
-    def test_crop_without_a_table_is_dropped_without_a_retry(self, pdf: Path):
-        api = FakeAPI([[_table()], []], [[NOT_A_TABLE]])
+    def test_table_without_a_caption_is_kept(self, pdf: Path):
+        [table] = _extract(pdf, FakeAPI([[_table("", "")], []])).tables
 
-        assert _extract(pdf, api).tables == []
-        assert len(api.sent) == 1
+        assert table.caption
+        assert table.rows == ROWS
 
-    def test_recrop_replaces_the_first_answer(self, pdf: Path):
-        whole = _response(rows=[["1", "2"], ["3", "4"]])
-        api = FakeAPI([[_table()], []], [[RECROP], [whole]])
+    @pytest.mark.parametrize("rows", [[], [["", ""], [""]]])
+    def test_table_without_cells_is_left_out_and_counted(self, pdf: Path, rows):
+        found = _extract(pdf, FakeAPI([[_table(rows=rows), _table("Table 2. More", "2")], []]))
 
-        assert len(_extract(pdf, api).tables[0].rows) == 2
-        first, second = (pymupdf.Rect(specs[0].bbox) for specs in api.sent)
-        assert first.contains(second) and first != second
-
-    @pytest.mark.parametrize("answers", [[UNREADABLE], [INCOMPLETE], [RECROP, UNREADABLE]])
-    def test_failed_table_is_read_from_the_full_page(self, pdf: Path, answers):
-        whole = _response(rows=[["1", "2"], ["3", "4"]])
-        api = FakeAPI([[_table()], []], [[a] for a in [*answers, whole]])
-
-        assert len(_extract(pdf, api).tables[0].rows) == 2
-        assert api.sent[-1][0].bbox == (0, 0, 600, 800)
-
-    def test_first_answer_is_kept_if_the_retries_fail(self, pdf: Path):
-        api = FakeAPI([[_table()], []], [[INCOMPLETE], [UNREADABLE]])
-
-        assert _extract(pdf, api).tables[0].rows == [["1", ""]]
-
-    def test_unreadable_table_is_left_out(self, pdf: Path):
-        api = FakeAPI([[_table()], []], [[UNREADABLE], [UNREADABLE]])
-        found = _extract(pdf, api)
-
-        assert found.tables == []
+        assert [t.number for t in found.tables] == ["2"]
         assert found.tables_unread == 1
-        assert len(found.vision_details) == 1
 
-    def test_table_without_a_caption_is_never_read_from_the_full_page(self, pdf: Path):
-        api = FakeAPI([[_table("")], []], [[UNREADABLE], [_response()]])
+    def test_tables_are_numbered_within_their_page(self, pdf: Path):
+        pages = [[_table(), _table("Table 2. More", "2")], [_table("Table 3. New", "3")]]
 
-        assert len(_extract(pdf, api).tables) == 1
-        first, second = api.sent
-        assert first[0].bbox == second[0].bbox
+        tables = _extract(pdf, FakeAPI(pages)).tables
 
-    def test_full_page_answer_that_repeats_a_table_is_dropped(self, pdf: Path):
-        other = PageItem("table", (100, 500, 300, 600), "Table 2. More", None)
-        same = _response("Table 1. Results")
-        api = FakeAPI([[_table(), other], []], [[same, UNREADABLE], [same]])
+        assert [(t.page_num, t.table_index) for t in tables] == [(1, 0), (1, 1), (2, 0)]
 
-        [table] = _extract(pdf, api).tables
-        assert table.caption == "Table 1. Results"
+    def test_continued_table_takes_the_caption_of_the_earlier_table_with_its_number(self, pdf: Path):
+        other = _table("Table 2. More", "2")
+        part = _table("Table 1 (continued)", "1", continued=True)
 
-    def test_continued_table_takes_the_caption_and_number_of_its_first_part(self, tmp_path: Path):
+        tables = _extract(pdf, FakeAPI([[_table(), other], [part]])).tables
+
+        assert [t.caption for t in tables] == ["Table 1. Results", "Table 2. More", "Table 1. Results"]
+        assert [t.continues_previous for t in tables] == [False, False, True]
+
+    def test_continued_table_without_a_caption_takes_the_caption_of_the_last_table_before_it(
+        self, tmp_path: Path,
+    ):
         path = tmp_path / "long.pdf"
         with pymupdf.open() as doc:
             for _ in range(3):
                 doc.new_page()
             doc.save(str(path))
-        parts = [_table(), _table("", "", continues_previous=True), _table("", "", continues_previous=True)]
-        api = FakeAPI([[part] for part in parts], [[_response()] * 3])
+        part = _table("", "", continued=True)
+        pages = [[_table("Table 1. A", "1"), _table("Table 2. B", "2")], [part], [part]]
 
-        tables = _extract(path, api).tables
+        tables = _extract(path, FakeAPI(pages)).tables
 
-        assert [t.number for t in tables] == ["1"] * 3
-        assert [t.caption for t in tables] == ["Table 1. Results"] + ["Table 1. Results (continued)"] * 2
+        assert [t.caption for t in tables] == ["Table 1. A", "Table 2. B", "Table 2. B", "Table 2. B"]
 
-    def test_continued_table_follows_the_last_table_of_the_previous_page(self, pdf: Path):
-        continued = _table("Table 2 (cont.)", "2", continues_previous=True)
-        api = FakeAPI([[_table(), _table("Table 2. More", "2")], [continued, _table("Table 3. New", "3")]],
-                      [[_response(rows=[[str(i)]]) for i in range(4)]])
+    def test_parts_of_a_table_without_any_caption_share_one_caption(self, pdf: Path):
+        first, second = _extract(pdf, FakeAPI([[_table("", "")], [_table("", "", continued=True)]])).tables
 
-        assert [t.caption for t in _extract(pdf, api).tables][2:] == ["Table 2. More (continued)", "Table 3. New"]
+        assert first.caption == second.caption
 
-    def test_continued_table_without_a_first_part_keeps_its_caption(self, pdf: Path):
-        api = FakeAPI([[], [_table("Table 2 (cont.)", "2", continues_previous=True)]], [[_response()]])
+    def test_continued_table_without_a_table_on_the_previous_page_keeps_its_caption(self, tmp_path: Path):
+        path = tmp_path / "gap.pdf"
+        with pymupdf.open() as doc:
+            for _ in range(3):
+                doc.new_page()
+            doc.save(str(path))
+        pages = [[_table()], [], [_table("", "", continued=True)]]
 
-        assert _extract(pdf, api).tables[0].caption == "Table 2 (cont.)"
+        first, second = _extract(path, FakeAPI(pages)).tables
+
+        assert second.caption != first.caption
+
+    @pytest.mark.parametrize("part", [
+        _table("Table 3 (continued)", "3", continued=True),
+    ])
+    def test_continued_table_without_an_earlier_table_keeps_its_caption(self, pdf: Path, part):
+        first, second = _extract(pdf, FakeAPI([[_table()], [part]])).tables
+
+        assert second.caption != first.caption
+        assert second.continues_previous
 
     def test_answers_go_to_the_right_document(self, pdf: Path):
-        api = FakeAPI(
-            [[_table("Table 1. A")], [], [], [_table("Table 1. B")]], [[_response(), _response()]],
-        )
+        api = FakeAPI([[_table("Table 1. A")], [], [], [_table("Table 1. B")]])
         found = extract_visuals({k: PendingVisionWork(pdf) for k in ("a", "b")}, api)
 
         assert [(t.page_num, t.caption) for t in found["a"].tables] == [(1, "Table 1. A")]

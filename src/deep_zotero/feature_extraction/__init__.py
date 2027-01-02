@@ -1,1 +1,1 @@
-"""Vision requests, table transcription and cell cleaning."""
+"""Vision requests for figures and tables, and sideways scanned pages."""

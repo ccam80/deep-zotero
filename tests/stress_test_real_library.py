@@ -31,12 +31,6 @@ import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from deep_zotero.feature_extraction.debug_db import (
-    clear_vision_results,
-    create_extended_tables,
-    write_vision_agent_result,
-    write_vision_run_detail,
-)
 # ---------------------------------------------------------------------------
 # Corpus selection: 10 papers chosen for maximum diversity
 # ---------------------------------------------------------------------------
@@ -497,12 +491,6 @@ class StressTestReport:
         lines.append("_(See OCR test results in the test output above)_")
         lines.append("")
 
-        # Vision extraction report (requires debug DB)
-        if self.db_path is not None:
-            vision_lines = _build_vision_extraction_report(self.db_path)
-            if vision_lines:
-                lines.append("")
-                lines.extend(vision_lines)
 
         return "\n".join(lines)
 
@@ -845,13 +833,13 @@ def run_stress_test():
                     severity="MAJOR" if comp.grade in ("D", "F") else "MINOR",
                 )
 
-                # --- 3d.1: Tables located but not transcribed ---
+                # --- 3d.1: Tables located without cells ---
                 if comp.tables_unread > 0:
                     report.add(
                         "unread-tables",
                         short_name,
                         False,
-                        f"{comp.tables_unread} table(s) were located but not transcribed.",
+                        f"{comp.tables_unread} table(s) were located but have no cells.",
                         severity="MAJOR",
                     )
 
@@ -1572,7 +1560,6 @@ def write_debug_database(
 
     con = sqlite3.connect(str(db_path))
     con.executescript(_SCHEMA)
-    create_extended_tables(con)
 
     # --- run metadata ---
     meta_rows = [
@@ -1673,31 +1660,6 @@ def write_debug_database(
                 ),
             )
 
-        # --- vision extraction details ---
-        if extraction.vision_details:
-            for vi, vd in enumerate(extraction.vision_details):
-                table_id = _make_simple_table_id(
-                    item_key, vd["text_layer_caption"], vd["page_num"], vi
-                )
-                write_vision_agent_result(
-                    con,
-                    table_id=table_id,
-                    agent_idx=0,
-                    model="claude-haiku-5-5",
-                    raw_response=vd["raw_response"],
-                    headers_json=json.dumps(vd["headers"]),
-                    rows_json=json.dumps(vd["rows"]),
-                    table_label=vd["table_label"],
-                    is_incomplete=vd["is_incomplete"],
-                    incomplete_reason=vd["incomplete_reason"],
-                    parse_success=vd["parse_success"],
-                    execution_time_ms=None,
-                    agent_role="transcriber",
-                    footnotes=vd["footnotes"],
-                    cell_accuracy_pct=None,
-                )
-                write_vision_run_detail(con, table_id=table_id, details_dict=vd)
-
         # --- figures ---
         for fig in extraction.figures:
             has_img = 1 if (fig.image_path and fig.image_path.exists()) else 0
@@ -1747,228 +1709,6 @@ def write_debug_database(
 
 
 # ---------------------------------------------------------------------------
-# Vision extraction report builder
-# ---------------------------------------------------------------------------
-
-
-def _build_vision_extraction_report(db_path: Path) -> list[str]:
-    """Query vision_run_details and vision_agent_results from the debug DB.
-
-    Returns markdown lines for the Vision Extraction Report section, or an
-    empty list when no vision data was recorded (vision_api was None).
-    """
-    con = sqlite3.connect(str(db_path))
-    try:
-        count_row = con.execute(
-            "SELECT COUNT(*) FROM vision_run_details"
-        ).fetchone()
-        if count_row[0] == 0:
-            return []
-
-        lines: list[str] = []
-        lines.append("## Vision Extraction Report")
-        lines.append("")
-
-        # --- Summary metrics ---
-        total = con.execute(
-            "SELECT COUNT(*) FROM vision_run_details"
-        ).fetchone()[0]
-        parse_success = con.execute(
-            "SELECT COUNT(*) FROM vision_run_details WHERE parse_success = 1"
-        ).fetchone()[0]
-        recropped = con.execute(
-            "SELECT COUNT(*) FROM vision_run_details WHERE recropped = 1"
-        ).fetchone()[0]
-        incomplete = con.execute(
-            "SELECT COUNT(*) FROM vision_run_details WHERE is_incomplete = 1"
-        ).fetchone()[0]
-
-        parse_pct = 100 * parse_success / total if total else 0.0
-        recrop_pct = 100 * recropped / total if total else 0.0
-        incomplete_pct = 100 * incomplete / total if total else 0.0
-
-        lines.append("| Metric | Value |")
-        lines.append("|--------|-------|")
-        lines.append(f"| Tables attempted | {total} |")
-        lines.append(f"| Parse success | {parse_success} ({parse_pct:.1f}%) |")
-        lines.append(f"| Re-crops performed | {recropped} ({recrop_pct:.1f}%) |")
-        lines.append(f"| Incomplete tables | {incomplete} ({incomplete_pct:.1f}%) |")
-        lines.append("")
-
-        # --- Per-paper breakdown ---
-        paper_rows = con.execute(
-            """
-            SELECT
-                p.short_name,
-                COUNT(vrd.table_id) AS total,
-                SUM(vrd.parse_success) AS parsed,
-                SUM(vrd.recropped) AS recrops,
-                SUM(vrd.is_incomplete) AS incomplete
-            FROM vision_run_details vrd
-            LEFT JOIN extracted_tables et ON et.table_id = vrd.table_id
-            LEFT JOIN papers p ON p.item_key = et.item_key
-            GROUP BY p.short_name
-            ORDER BY p.short_name
-            """
-        ).fetchall()
-
-        if paper_rows:
-            lines.append("### Per-paper breakdown")
-            lines.append("")
-            lines.append("| Paper | Tables | Parsed | Re-cropped | Incomplete |")
-            lines.append("|-------|--------|--------|------------|------------|")
-            for short_name, total_p, parsed_p, recrops_p, incomplete_p in paper_rows:
-                label = short_name if short_name else "(unknown)"
-                lines.append(
-                    f"| {label} | {total_p} | {parsed_p} "
-                    f"| {recrops_p} | {incomplete_p} |"
-                )
-            lines.append("")
-
-        # --- Caption changes ---
-        caption_rows = con.execute(
-            """
-            SELECT table_id, text_layer_caption, vision_caption
-            FROM vision_run_details
-            WHERE vision_caption IS NOT NULL
-              AND vision_caption != ''
-              AND vision_caption != text_layer_caption
-            ORDER BY table_id
-            """
-        ).fetchall()
-
-        if caption_rows:
-            lines.append("### Caption changes (text-layer → vision)")
-            lines.append("")
-            lines.append("| Table ID | Text Layer | Vision |")
-            lines.append("|----------|-----------|--------|")
-            for table_id, text_cap, vision_cap in caption_rows:
-                text_short = (text_cap or "")[:60].replace("|", "/")
-                vision_short = (vision_cap or "")[:60].replace("|", "/")
-                lines.append(f"| {table_id} | {text_short} | {vision_short} |")
-            lines.append("")
-
-        return lines
-    finally:
-        con.close()
-
-
-# ---------------------------------------------------------------------------
-# Selective re-run helpers
-# ---------------------------------------------------------------------------
-
-
-def _load_corpus_items():
-    """Load Zotero items for the corpus (phase 1 only)."""
-    from deep_zotero.zotero_client import ZoteroClient
-    from deep_zotero.config import Config
-
-    config = Config.load()
-    zotero = ZoteroClient(config.zotero_data_dir)
-    all_items = zotero.get_all_items_with_pdfs()
-    items_by_key = {i.item_key: i for i in all_items}
-
-    corpus_items = []
-    skipped = []
-    for item_key, short_name, reason, gt in CORPUS:
-        item = items_by_key.get(item_key)
-        if item is None:
-            skipped.append(f"  SKIP {item_key} ({short_name}): not in library")
-            continue
-        if not item.pdf_path or not item.pdf_path.exists():
-            skipped.append(f"  SKIP {item_key} ({short_name}): PDF missing")
-            continue
-        corpus_items.append((item, short_name, gt))
-    return corpus_items, skipped
-
-
-def run_vision_only(paper_filter: str | None, db_path: Path):
-    """Re-run vision API extraction, replacing old rows."""
-    corpus_items, skipped = _load_corpus_items()
-    for msg in skipped:
-        print(msg)
-
-    if paper_filter:
-        corpus_items = [
-            (item, sn, gt) for item, sn, gt in corpus_items
-            if item.item_key == paper_filter
-        ]
-        if not corpus_items:
-            print(f"ERROR: paper {paper_filter} not found in corpus")
-            sys.exit(1)
-
-    from deep_zotero.pdf_processor import extract_document
-    from deep_zotero.visuals import resolve_pending_vision
-
-    api_key = os.environ.get("ANTHROPIC_API_KEY")
-    if not api_key:
-        print("ERROR: ANTHROPIC_API_KEY not set")
-        sys.exit(1)
-    from deep_zotero.feature_extraction.vision_api import VisionAPI
-    vision_api = VisionAPI(api_key=api_key)
-    print(f"\nVision-only re-run: {len(corpus_items)} papers, model={vision_api._model}")
-
-    # Clear old vision rows
-    for item, sn, gt in corpus_items:
-        deleted = clear_vision_results(str(db_path), item_key=item.item_key)
-        if deleted:
-            print(f"  Cleared {deleted} old vision rows for {sn}")
-
-    # Extract documents (needed for vision specs)
-    doc_data: dict[str, tuple] = {}
-    for item, short_name, gt in corpus_items:
-        print(f"  Extracting [{short_name}]...", end=" ", flush=True)
-        extraction = extract_document(
-            item.pdf_path,
-            write_images=True,
-            images_dir=Path(__file__).parent.parent / "_stress_test_figures" / item.item_key,
-            vision_api=vision_api,
-        )
-        print(f"{len(extraction.pages)} pages")
-        doc_data[item.item_key] = (extraction, item, short_name, gt)
-
-    # Resolve vision batch
-    print(f"  Resolving vision batch: {len(doc_data)} papers...")
-    resolve_pending_vision(
-        {k: v[0] for k, v in doc_data.items()},
-        vision_api,
-    )
-
-    # Write to DB
-    with sqlite3.connect(str(db_path)) as con:
-        for item_key, (extraction, item, short_name, gt) in doc_data.items():
-            if not extraction.vision_details:
-                continue
-
-            for vi, vd in enumerate(extraction.vision_details):
-                table_id = _make_simple_table_id(
-                    item_key, vd["text_layer_caption"], vd["page_num"], vi
-                )
-                write_vision_agent_result(
-                    con,
-                    table_id=table_id,
-                    agent_idx=0,
-                    model="claude-haiku-5-5",
-                    raw_response=vd["raw_response"],
-                    headers_json=json.dumps(vd["headers"]),
-                    rows_json=json.dumps(vd["rows"]),
-                    table_label=vd["table_label"],
-                    is_incomplete=vd["is_incomplete"],
-                    incomplete_reason=vd["incomplete_reason"],
-                    parse_success=vd["parse_success"],
-                    execution_time_ms=None,
-                    agent_role="transcriber",
-                    footnotes=vd["footnotes"],
-                    cell_accuracy_pct=None,
-                )
-                write_vision_run_detail(con, table_id=table_id, details_dict=vd)
-
-            print(f"  {short_name}: {len(extraction.vision_details)} vision results written")
-
-    print(f"\nDone. Vision results updated in {db_path}")
-
-
-# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
@@ -1976,23 +1716,6 @@ def _build_argparser():
     import argparse
     p = argparse.ArgumentParser(
         description="Stress test: real-world researcher workflow simulation",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""\
-Selective re-run examples:
-  # Re-run vision API for all papers
-  python stress_test_real_library.py --vision-only
-
-  # Re-run vision API for a single paper
-  python stress_test_real_library.py --vision-only --paper SCPXVBLY
-""",
-    )
-    p.add_argument(
-        "--vision-only", action="store_true",
-        help="Only re-run vision API extraction (requires ANTHROPIC_API_KEY)",
-    )
-    p.add_argument(
-        "--paper",
-        help="Only process this paper (item_key, e.g. SCPXVBLY)",
     )
     p.add_argument(
         "--db", type=Path,
@@ -2010,15 +1733,6 @@ if __name__ == "__main__":
 
     args = _build_argparser().parse_args()
 
-    # --- Mode: vision-only re-run ---
-    if args.vision_only:
-        if not args.db.exists():
-            print(f"ERROR: database not found at {args.db}")
-            sys.exit(1)
-        run_vision_only(args.paper, args.db)
-        sys.exit(0)
-
-    # --- Mode: full stress test (default) ---
     print("=" * 70)
     print("  STRESS TEST: deep-zotero")
     print("  Real papers, real searches, real expectations")
@@ -2038,7 +1752,7 @@ if __name__ == "__main__":
         print(f"  Tables: run_metadata, papers, sections, pages, extracted_tables, extracted_figures, chunks, test_results")
         report.db_path = db_path
 
-    # Render report (includes vision section when db_path is set)
+    # Render report
     md = report.to_markdown()
     print("\n" + "=" * 70)
     print(md)
@@ -2046,12 +1760,6 @@ if __name__ == "__main__":
     # Save report
     report_path.write_text(md, encoding="utf-8")
     print(f"\nReport saved to: {report_path}")
-
-    # Also print vision section to stdout separately for visibility
-    if extractions:
-        vision_md_lines = _build_vision_extraction_report(report.db_path)
-        if vision_md_lines:
-            print("\n".join(vision_md_lines))
 
 
     # Exit with appropriate code

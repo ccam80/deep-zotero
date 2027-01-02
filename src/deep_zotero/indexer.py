@@ -28,7 +28,7 @@ from .figure_images import (
 logger = logging.getLogger(__name__)
 
 # Change this when you change how figures and tables are extracted, so that you can update them.
-VISUALS_VERSION = "page-vision-1"
+VISUALS_VERSION = "page-vision-2"
 
 # We update this many pages at a time so that you lose little work if you stop.
 _UPDATE_PAGES = 2000

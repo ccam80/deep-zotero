@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from .feature_extraction.sideways import SidewaysRegion
     from .indexer import IndexResult
 
 # Section detection confidence levels
@@ -62,12 +61,11 @@ class TextBox:
 
 @dataclass
 class PendingVisionWork:
-    """Document waiting for the vision model to locate and read its figures and tables."""
+    """Document waiting for the vision model to read its figures and tables."""
     pdf_path: Path
     images_dir: Path | None = None  # Folder for the figure images, or None to save none
     pages: list[PageExtraction] = field(default_factory=list)
     text_boxes: dict[int, list[TextBox]] = field(default_factory=dict)  # By page number
-    sideways: dict[int, SidewaysRegion] = field(default_factory=dict)  # By page number
 
 
 @dataclass
@@ -81,7 +79,6 @@ class DocumentExtraction:
     stats: dict
     quality_grade: str
     completeness: ExtractionCompleteness | None = None
-    vision_details: list[dict] | None = None
     pending_vision: PendingVisionWork | None = field(default=None, repr=False)
     failed_pages: list[int] = field(default_factory=list)  # Pages without a vision answer
 
@@ -95,6 +92,8 @@ class ExtractedFigure:
     caption: str | None  # None for orphaned figures (no caption found)
     image_path: Path | None = None  # Path to saved PNG
     number: str = ""  # As printed in the caption, such as "4", "II" or "A1"
+    caption_page: int | None = None  # Page on which the caption is printed, if its box is known
+    caption_bbox: tuple[float, float, float, float] | None = None  # Box of the caption on that page
     reference_context: str | None = None
     reference_chunk: int = -1  # Index of the text chunk in which it is mentioned, or -1
 
@@ -117,7 +116,7 @@ class ExtractionCompleteness:
     ocr_pages: int
     figures_found: int
     tables_found: int
-    tables_unread: int = 0         # Tables that were located but not transcribed
+    tables_unread: int = 0         # Tables that were located but have no cells
     failed_pages: int = 0          # Pages without a vision answer
     tables_with_captions: int = 0
     sections_identified: int = 0
@@ -133,7 +132,7 @@ class ExtractionCompleteness:
     def grade(self) -> str:
         """Return a letter grade for the completeness of the extraction.
 
-        Take the larger of the share of tables that were not transcribed and the share of
+        Take the larger of the share of tables without cells and the share of
         pages without a vision answer.
 
         F: no text
@@ -188,13 +187,15 @@ class ExtractedTable:
     page_num: int                              # 1-indexed
     table_index: int                           # Index within page (0-based)
     bbox: tuple[float, float, float, float]    # (x0, y0, x1, y1) bounding box
-    headers: list[str]                         # Column headers (may be empty)
-    rows: list[list[str]]                      # Data rows
+    headers: list[str]                         # Empty for a vision table, whose heading rows are in `rows`
+    rows: list[list[str]]                      # Rows of cells, as printed
     caption: str | None = ""                   # Detected caption text (None for orphans)
     caption_position: str = ""                 # "above" | "below" | ""
     footnotes: str = ""                        # Footnote text stripped from bottom rows
     number: str = ""                           # As printed in the caption, such as "4", "II" or "A1"
-    continues_previous: bool = False           # True if it continues a table from the previous page
+    continues_previous: bool = False           # True if it continues a table from an earlier page
+    caption_page: int | None = None            # Page on which the caption is printed, if its box is known
+    caption_bbox: tuple[float, float, float, float] | None = None  # Box of the caption on that page
     reference_context: str | None = None
     reference_chunk: int = -1                  # Index of the text chunk in which it is mentioned, or -1
     artifact_type: str | None = None           # None=real data, else layout artifact tag
@@ -220,16 +221,13 @@ class ExtractedTable:
         if self.caption:
             lines.append(f"**{self.caption}**\n")
 
-        # Headers
-        if self.headers:
-            lines.append("| " + " | ".join(self.headers) + " |")
-            lines.append("| " + " | ".join(["---"] * len(self.headers)) + " |")
-
-        # Rows
-        for row in self.rows:
-            # Pad row to match header count if needed
+        # Put the first row above the rule when there are no headers, because markdown needs a row there.
+        rows = [self.headers, *self.rows] if self.headers else self.rows
+        for i, row in enumerate(rows):
             padded = row + [""] * (self.num_cols - len(row))
             lines.append("| " + " | ".join(padded[:self.num_cols]) + " |")
+            if i == 0:
+                lines.append("| " + " | ".join(["---"] * self.num_cols) + " |")
 
         # Footnotes
         if self.footnotes:
