@@ -92,6 +92,8 @@ class ExtractedFigure:
     caption: str | None  # None for orphaned figures (no caption found)
     image_path: Path | None = None  # Path to saved PNG
     number: str = ""  # As printed in the caption, such as "4", "II" or "A1"
+    caption_page: int | None = None  # Page on which the caption is printed, if its box is known
+    caption_bbox: tuple[float, float, float, float] | None = None  # Box of the caption on that page
     reference_context: str | None = None
     reference_chunk: int = -1  # Index of the text chunk in which it is mentioned, or -1
 
@@ -192,6 +194,8 @@ class ExtractedTable:
     footnotes: str = ""                        # Footnote text stripped from bottom rows
     number: str = ""                           # As printed in the caption, such as "4", "II" or "A1"
     continues_previous: bool = False           # True if it continues a table from an earlier page
+    caption_page: int | None = None            # Page on which the caption is printed, if its box is known
+    caption_bbox: tuple[float, float, float, float] | None = None  # Box of the caption on that page
     reference_context: str | None = None
     reference_chunk: int = -1                  # Index of the text chunk in which it is mentioned, or -1
     artifact_type: str | None = None           # None=real data, else layout artifact tag

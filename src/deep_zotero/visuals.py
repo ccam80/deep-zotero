@@ -179,6 +179,8 @@ def _build_figures(
                 ),
                 image_path=image_path,
                 number=item.number,
+                caption_page=item.caption_page,
+                caption_bbox=item.caption_bbox,
             ))
     return figures
 
@@ -201,7 +203,8 @@ def _build_tables(
     Returns
     -------
     tables : list of ExtractedTable
-        Tables in page order, each with the box around the table and its caption.
+        Tables in page order. You get each table's box drawn around the table and its
+        caption when both are on one page, and around the table alone otherwise.
     tables_unread : int
         Number of tables left out because the model returned no cells for them.
     """
@@ -229,7 +232,11 @@ def _build_tables(
             tables.append(ExtractedTable(
                 page_num=page_num,
                 table_index=n_on_page,
-                bbox=_add_margin(load_page(doc, page_num), item.bbox, item.caption_bbox),
+                bbox=_add_margin(
+                    load_page(doc, page_num), item.bbox,
+                    # We add the caption to the box only when it is printed on the table's page.
+                    item.caption_bbox if item.caption_page in (None, page_num) else None,
+                ),
                 headers=[],
                 rows=[
                     [_normalize_ligatures(cell) for cell in row] + [""] * (n_cols - len(row))
@@ -240,6 +247,8 @@ def _build_tables(
                 extraction_strategy="vision",
                 number=item.number,
                 continues_previous=item.continued,
+                caption_page=item.caption_page,
+                caption_bbox=item.caption_bbox,
             ))
             n_on_page += 1
             last_captions[page_num] = tables[-1].caption

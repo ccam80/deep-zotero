@@ -162,7 +162,7 @@ ROWS = [["Group", "Mean"], ["Totals", ""], ["A", "\u22120.5"]]
 
 def _item(kind="figure", box=BOX, caption="Fig. 1.\nA  plot", continued=False) -> dict:
     return {
-        "kind": kind, "box": list(box), "caption": caption, "caption_box": [],
+        "kind": kind, "box": list(box), "caption": caption, "caption_page": 0, "caption_box": [],
         "number": "1", "continued": continued,
     }
 
@@ -298,6 +298,20 @@ class TestLocating:
         assert "Fig. 1. Both" in text and "Table 1. One" in text and "Table 1. Other" in text
         assert [i.caption for i in read[0]] == ["Fig. 1. Whole"]
 
+    def test_one_answer_that_asks_for_a_page_is_shown_it_before_the_answers_are_compared(self, specs):
+        answers = _by_role(
+            a=_located(_item(caption=""), pages=[2]), b=_located(_item(caption="")),
+            amore1=_located(_item(caption="Fig. 1. From page 2")),
+            settle=_located(_item(caption="Fig. 1. Settled")),
+        )
+
+        read, [_first, more, settling] = _read(specs[:1], answers)
+
+        assert [_role(r) for r in more] == ["amore1"]
+        # Expect page 2 in the settling request, because one of the two answers saw it.
+        assert "Page 2" in _texts(settling[0]) and "Fig. 1. From page 2" in _texts(settling[0])
+        assert [i.caption for i in read[0]] == ["Fig. 1. Settled"]
+
     def test_item_without_a_usable_box_is_left_out(self, specs):
         read, _ = _read(specs[:1], lambda request: _located(_item(box=()), _item()))
 
@@ -325,13 +339,14 @@ class TestLocating:
     def test_other_pages_are_sent_when_asked_for(self, specs):
         asking = _located(pages=[1, 2, 3, 9])
 
-        _read_items, [_first, second] = _read(specs[1:2], _by_role(a=asking, b=asking, more1=_located()))
+        _read_items, [_first, second] = _read(specs[1:2], _by_role(a=asking, b=asking, amore1=_located(), bmore1=_located()))
 
         question, answer, extra = second[0]["params"]["messages"]
         assert (question["role"], answer["role"], extra["role"]) == ("user", "assistant", "user")
         assert answer["content"] == _located(pages=[1, 2, 3, 9])
         # Expect pages 1 and 3 because the model has page 2 and the document has no page 9.
-        assert [c["type"] for c in extra["content"]] == ["text", "image", "text", "image", "text"]
+        # Expect the line that says which reading it is after them.
+        assert [c["type"] for c in extra["content"]] == ["text", "image", "text", "image", "text", "text"]
         assert ("Page 1" in extra["content"][0]["text"], "Page 3" in extra["content"][2]["text"]) == (True, True)
 
     @pytest.mark.parametrize("zoom_turn, is_wide", [(0, True), (90, False)])
@@ -339,7 +354,7 @@ class TestLocating:
         box = (100, 200, 500, 400)
         asking = _located(zooms=[(box, zoom_turn)])
 
-        _read_items, [_first, second] = _read(specs[:1], _by_role(a=asking, b=asking, more1=_located()))
+        _read_items, [_first, second] = _read(specs[:1], _by_role(a=asking, b=asking, amore1=_located(), bmore1=_located()))
 
         pixmap = _image(_content(second[0])[1])
         assert max(pixmap.width, pixmap.height) > box[2] - box[0]
@@ -453,7 +468,7 @@ class TestReading:
                 return _cells()
             scale = _image(_content(request, 0)[0]).width / 600
             item = self._table(box=[round(v * scale) for v in table])
-            return _located({**item, "caption_box": [round(v * scale) for v in caption]})
+            return _located({**item, "caption_page": 1, "caption_box": [round(v * scale) for v in caption]})
 
         _read_items, [_located_round, reading] = _read([PageSpec("doc__page1", path, 1)], answer)
 
@@ -463,6 +478,25 @@ class TestReading:
         column = [image.pixel(image.width // 2, y)[0] < 128 for y in range(image.height)]
         assert not column[0]
         assert sum(a != b for a, b in zip(column, column[1:])) == 4
+
+    def test_caption_on_another_page_keeps_its_page_and_is_shown_with_the_table(self, specs):
+        def answer(request):
+            if _is_for_table(request):
+                return _cells()
+            if _role(request) in "ab":
+                return _located(self._table(caption=""), pages=[2])
+            scale = _image(_content(request)[1]).width / 600
+            caption_box = [round(v * scale) for v in (100, 700, 500, 720)]
+            return _located({**self._table(), "caption_page": 2, "caption_box": caption_box})
+
+        [[table], *_], [_located_round, _more, reading] = _read(specs[:1], answer)
+
+        assert table.caption_page == 2
+        assert table.caption_bbox == pytest.approx((100, 700, 500, 720), abs=1)
+        # Expect the table alone in its image, and the caption from the other page after it.
+        texts = [c["text"] for c in _content(reading[0]) if c["type"] == "text"]
+        assert any("caption, on page 2" in text for text in texts)
+        assert len([c for c in _content(reading[0]) if c["type"] == "image"]) == 3
 
     def test_model_settles_two_copies_that_differ(self, specs):
         other = [["Group", "Mean"], ["A", "0.5"]]

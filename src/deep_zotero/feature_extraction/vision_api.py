@@ -30,6 +30,7 @@ from .page_vision import (
     parse_cells_response,
     parse_page_response,
     parse_table_response,
+    render_caption,
     render_page,
     render_table,
     render_zoom,
@@ -153,7 +154,8 @@ class _Job:
     turn: int = 0  # Clockwise degrees by which to turn the page image
     table: PageItem | None = None  # Table to read, or None to locate on the page
     rivals: tuple[Answer, Answer] | None = None  # Two answers that differ, for the model to settle
-    thread: list[Answer] = field(default_factory=list)  # Answers that asked to see more, in order
+    # Answers that asked to see more, in order, by the role of the request that they follow
+    threads: dict[str, list[Answer]] = field(default_factory=dict)
 
     @property
     def settles_cells(self) -> bool:
@@ -171,17 +173,25 @@ class _Job:
             return LOCATE_SCHEMA
         return self.rivals[0].settling_schema(self.rivals[1]) if self.settles_cells else READ_SCHEMA
 
-    def parse(self, text: str, view: PageView) -> Answer | None:
+    def parse(self, text: str, views: dict[int, PageView]) -> Answer | None:
         """Convert the model's answer to the request, or return None if you cannot use it.
 
         For a request that settles the cells of two copies of a table, return the table that
         keeps what the two copies agree on.
+
+        Parameters
+        ----------
+        text : str
+            Answer of the model.
+        views : dict of int to PageView
+            View of each page image in the request, by page number.
         """
+        view = views[self.spec.page_num]
         if self.settles_cells:
             return parse_cells_response(text, view, *self.rivals)
         if self.table is not None:
             return parse_table_response(text, view)
-        return parse_page_response(text, view)
+        return parse_page_response(text, views, self.spec.page_num)
 
 
 # Generator that yields the next requests for a page or a table, as jobs with roles, and to
@@ -215,16 +225,8 @@ def _quote(value: object) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-def _settling_text(job: _Job, view: PageView) -> str:
-    """Return the part of a request that shows the model the points on which two answers differ.
-
-    Parameters
-    ----------
-    job : _Job
-        Job with two answers that differ.
-    view : PageView
-        View of the page image in the request.
-    """
+def _settling_text(job: _Job) -> str:
+    """Return the part of a request that shows the model the two answers of a job that differ."""
     first, second = job.rivals
     if job.settles_cells:
         fields = first.disputed_fields(second)
@@ -253,7 +255,7 @@ def _settling_text(job: _Job, view: PageView) -> str:
         f"Answer A:\n{first.raw_text}\n\nAnswer B:\n{second.raw_text}\n\n"
         "Either answer can be wrong, and both can be, also where they agree. Look at the "
         f"{'page image' if job.table is None else 'images'} again and give the whole correct "
-        f"answer for this {'page' if job.table is None else 'table'}."
+        f"answer for {f'page {job.spec.page_num}' if job.table is None else 'this table'}."
     )
 
 
@@ -461,7 +463,7 @@ class VisionAPI:
     # ------------------------------------------------------------------
 
     def _build_requests(
-        self, asks: list[tuple[_Job, str]], views: dict[str, PageView],
+        self, asks: list[tuple[_Job, str]], views: dict[str, dict[int, PageView]],
     ) -> Iterator[dict]:
         """Yield the batch request for each job and role.
 
@@ -470,8 +472,9 @@ class VisionAPI:
         asks : list of tuple
             Jobs with the role of each request. Put the jobs of a document together, so that
             you open it once.
-        views : dict of str to PageView
-            Dictionary to which to add the view of each job's page image, by job key.
+        views : dict of str to dict
+            Dictionary to which to add the views of the page images in each job's request, by
+            job key and then by page number.
 
         Yields
         ------
@@ -509,8 +512,8 @@ class VisionAPI:
 
     def _build_messages(
         self, doc: pymupdf.Document, job: _Job, role: str,
-    ) -> tuple[list[dict], PageView]:
-        """Return the messages of a job's request, and the view of its page image.
+    ) -> tuple[list[dict], dict[int, PageView]]:
+        """Return the messages of a job's request, and the view of each page image in it by page number.
 
         Start with the page image and its text, marked for the cache, because every request
         about the page repeats them.
@@ -518,6 +521,7 @@ class VisionAPI:
         spec = job.spec
         page = load_page(doc, spec.page_num)
         image, view = render_page(page, job.turn)
+        views = {spec.page_num: view}
         stored = page.get_text("text").strip()
         content: list[dict] = [
             # Refuse a resized image because its coordinates would not match.
@@ -528,7 +532,7 @@ class VisionAPI:
                     f"This is page {spec.page_num} of {len(doc)}. "
                     f"The page image is {image.width} x {image.height} pixels.\n\n"
                     + (f"Stored text of the page:\n\n{stored}" if stored
-                       else "The PDF file stores no text for this page.")
+                       else "The PDF file stores no text for this page, so read everything from the image.")
                 ),
                 "cache_control": _CACHED,
             },
@@ -539,37 +543,51 @@ class VisionAPI:
             if image is not None:
                 content.append(_image_block(image))
 
+        def add_page(number: int, label: str) -> None:
+            image, views[number] = render_page(load_page(doc, number), job.turn)
+            add(f"{label}, {image.width} x {image.height} pixels:", image)
+
         table = job.table
         if table is None:
             add("This is stage 1. Locate the figures and tables of this page.")
         else:
             # Show the previous page so that the model can tell whether the table continues one there.
             if spec.page_num > 1 and (not table.caption or table.continued):
-                add(
-                    f"Page {spec.page_num - 1}, the previous page:",
-                    render_page(load_page(doc, spec.page_num - 1), job.turn)[0],
-                )
+                add_page(spec.page_num - 1, f"Page {spec.page_num - 1}, the previous page")
             add(
                 f"This is stage 2. Read the table at {view.to_pixels(table.bbox)} of the page "
                 f"image, with the caption {table.caption!r}. The table, enlarged:",
                 render_table(page, table, job.turn, _TABLE_MARGIN),
             )
-        if job.rivals is not None:
-            add(_settling_text(job, view))
+            if table.caption_bbox is not None and table.caption_page != spec.page_num:
+                add(
+                    f"Its caption, on page {table.caption_page}, enlarged:",
+                    render_caption(load_page(doc, table.caption_page), table, job.turn, _TABLE_MARGIN),
+                )
+        def others(answers: Iterable[Answer]) -> list[int]:
+            numbers = dict.fromkeys(number for answer in answers for number in answer.pages)
+            return [n for n in numbers if 1 <= n <= len(doc) and n not in views][:_MAX_EXTRA_PAGES]
+
+        first_role = role.split("more")[0]
+        if first_role == "settle":
+            # Show the pages that the two answers saw, so that the model can check what they took from them.
+            for number in others(a for key in _READINGS for a in job.threads.get(key, [])):
+                add_page(number, f"Page {number}")
+            add(_settling_text(job))
         messages = [{"role": "user", "content": content}]
-        for n, answer in enumerate(job.thread, 1):
+        for n, answer in enumerate(job.threads.get(first_role, []), 1):
             content = []
-            others = [
-                number for number in dict.fromkeys(answer.pages)
-                if 1 <= number <= len(doc) and number != spec.page_num
-            ]
-            for number in others[:_MAX_EXTRA_PAGES]:
-                add(f"Page {number}:", render_page(load_page(doc, number), job.turn)[0])
+            for number in others([answer]):
+                add_page(number, f"Page {number}")
             for zoom in answer.zooms[:_MAX_ZOOMS]:
                 add(f"The area {zoom.pixel_box} of the page image, enlarged:", render_zoom(page, zoom))
+            about = "" if table is not None else (
+                f" Your answer is about page {spec.page_num}: return its figures and tables, with "
+                f"each box in pixels of the image of page {spec.page_num}."
+            )
             add(
                 "These are the images you asked for. Give your whole answer again, corrected "
-                "where you need to."
+                "where you need to." + about
                 + (" This is your last turn, so ask for nothing more." if n == _MAX_EXTRA_TURNS else "")
             )
             messages += [
@@ -578,11 +596,11 @@ class VisionAPI:
             ]
         # Cache the whole request because the other answer and any later turn repeat it.
         messages[-1]["content"][-1]["cache_control"] = _CACHED
-        if role in _READINGS:
+        if first_role in _READINGS:
             # Give each of the two requests its own last line, after the cached part, because
             # identical requests in one batch often return the same answer.
-            messages[-1]["content"].append({"type": "text", "text": _READINGS[role]})
-        return messages, view
+            messages[-1]["content"].append({"type": "text", "text": _READINGS[first_role]})
+        return messages, views
 
     def _ask(self, asks: list[tuple[_Job, str]]) -> dict[tuple[str, str], Answer]:
         """Send one batch with the request of each job and role.
@@ -600,7 +618,7 @@ class VisionAPI:
         # Keep the requests of a document, of a page and of a job together, to open each
         # document once and to send requests that share a cached start one after the other.
         asks = sorted(asks, key=lambda ask: (str(ask[0].spec.pdf_path), ask[0].spec.page_num, ask[0].key, ask[1]))
-        views: dict[str, PageView] = {}
+        views: dict[str, dict[int, PageView]] = {}
         raw = self._submit_and_poll(self._build_requests(asks, views))
         answers: dict[tuple[str, str], Answer] = {}
         for job, role in asks:
@@ -647,38 +665,57 @@ class VisionAPI:
                     del waiting[key]
 
     @staticmethod
-    def _settle(job: _Job) -> Generator[list[tuple[_Job, str]], dict[str, Answer], Answer | None]:
+    def _show_more(
+        job: _Job, answers: dict[str, Answer | None],
+    ) -> Generator[list[tuple[_Job, str]], dict[str, Answer], None]:
+        """Yield the requests that show each answer what it asked to see, and update the answers in place.
+
+        Give the model another turn for each answer that asks to see other pages or an enlarged
+        area, up to ``_MAX_EXTRA_TURNS`` turns.
+
+        Parameters
+        ----------
+        job : _Job
+            Job of the answers.
+        answers : dict of str to (Answer or None)
+            Answers by the role of their first request.
+        """
+        for n in range(1, _MAX_EXTRA_TURNS + 1):
+            asking = [role for role, answer in answers.items() if answer is not None and answer.needs_more]
+            if not asking:
+                return
+            for role in asking:
+                job.threads.setdefault(role, []).append(answers[role])
+            got = yield [(job, f"{role}more{n}") for role in asking]
+            for role in asking:
+                # Keep the answer before the request, without the request, if this turn fails.
+                answers[role] = got.get(f"{role}more{n}") or replace(answers[role], pages=[], zooms=[])
+
+    def _settle(self, job: _Job) -> Generator[list[tuple[_Job, str]], dict[str, Answer], Answer | None]:
         """Yield the requests that settle one answer for a job, and return that answer.
 
-        Ask twice. If the two answers differ, show them to the model and take its answer.
-        Then give the model another turn each time it asks to see other pages or an enlarged
-        area, up to ``_MAX_EXTRA_TURNS`` turns.
+        Ask twice, and show each answer what it asks to see. If the two answers then differ,
+        show them to the model, take its answer, and show that answer what it asks to see.
 
         Returns
         -------
         Answer or None
             Settled answer, or None if the model gave no usable answer.
         """
-        answers = yield [(job, "a"), (job, "b")]
-        first, second = answers.get("a"), answers.get("b")
-        if first is not None and second is not None and not first.agrees_with(second):
-            job.rivals = (first, second)
-            answer = (yield [(job, "settle")]).get("settle")
-            if answer is None:
-                # Continue from the second answer because we have no settled one.
-                answer, job.rivals = second, None
-        else:
-            answer = second or first
-        if answer is None:
-            return None
-        for n in range(1, _MAX_EXTRA_TURNS + 1):
-            if not answer.needs_more:
-                break
-            job.thread.append(answer)
-            role = f"more{n}"
-            # Keep the answer before the request, without the request, if this turn fails.
-            answer = (yield [(job, role)]).get(role) or replace(answer, pages=[], zooms=[])
-        return answer
+        got = yield [(job, "a"), (job, "b")]
+        answers = {role: got.get(role) for role in _READINGS}
+        yield from self._show_more(job, answers)
+        first, second = answers["a"], answers["b"]
+        if first is None or second is None or first.agrees_with(second):
+            return second or first
+        job.rivals = (first, second)
+        settled = {"settle": (yield [(job, "settle")]).get("settle")}
+        if settled["settle"] is None:
+            # Return the second answer because we have no settled one.
+            job.rivals = None
+            return second
+        yield from self._show_more(job, settled)
+        return settled["settle"]
 
     def _read_page(
         self, spec: PageSpec, located: dict[str, list[PageItem]], flows: list[_Flow],

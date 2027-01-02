@@ -28,8 +28,8 @@ PAGE_SYSTEM = """You read the figures and tables of a document, one page at a ti
 two stages, and each request says which stage it is.
 
 Every request starts with an image of the page and the text that the PDF file stores for the \
-page. The stored text can be missing, out of order or wrong. Where it differs from an image, \
-follow the image.
+page. Read everything you return from the images. The stored text can be missing, incomplete, \
+out of order or wrong, so use it only to check what you read, where it has the same words.
 
 Stage 1: locate.
 
@@ -43,11 +43,18 @@ For each one give:
 - box: the box around the whole figure or table, with all of its panels, headings, labels \
 and notes.
 - caption: its full caption or title as printed, starting with its label, or "" if it has none.
-- caption_box: the box around its caption, or [] if it has none.
+- caption_page: the number of the page on which its caption is printed, or 0 if it has none.
+- caption_box: the box around its caption, in pixels of the image of that page, or [] if it \
+has none.
 - number: its number as printed in the caption, such as "4", "II" or "A1", or "" if it has none.
 - continued: true if it is a later part of a table that began on an earlier page.
 
 Give each box as [x1, y1, x2, y2] in pixels of the page image.
+
+A caption can be printed on a different page from its figure or table. If a caption on this \
+page does not match the figure or table beside it, or the page has a different number of \
+captions than of figures and tables, ask for the neighbouring pages and check where each \
+caption belongs.
 
 Stage 2: read.
 
@@ -106,6 +113,7 @@ _ITEM_SCHEMA = _object({
     "kind": {"type": "string", "enum": ["figure", "table"]},
     "box": _BOX_SCHEMA,
     "caption": {"type": "string"},
+    "caption_page": {"type": "integer"},
     "caption_box": _BOX_SCHEMA,
     "number": {"type": "string"},
     "continued": {"type": "boolean"},
@@ -150,6 +158,7 @@ class PageItem:
     continued: bool = False  # True if it is a later part of a table from an earlier page
     rows: list[list[str]] = field(default_factory=list)  # Cells of a table, as printed
     notes: str = ""  # Notes printed under a table
+    caption_page: int | None = None  # Page on which the caption is printed, or None without a caption box
 
 
 @dataclass
@@ -395,11 +404,20 @@ def render_zoom(page: pymupdf.Page, zoom: Zoom) -> pymupdf.Pixmap:
 
 
 def render_table(page: pymupdf.Page, table: PageItem, turn: int, margin: float) -> pymupdf.Pixmap:
-    """Render a table with its caption and a margin in points, turned, as large as you can send it."""
+    """Render a table and a margin in points, turned, as large as you can send it.
+
+    Include the caption if it is printed on the table's page.
+    """
     rect = pymupdf.Rect(table.bbox)
-    if table.caption_bbox is not None:
+    if table.caption_bbox is not None and table.caption_page in (None, page.number + 1):
         rect |= pymupdf.Rect(table.caption_bbox)
     return _render(page, (rect + (-margin, -margin, margin, margin)) & page.rect, turn)[0]
+
+
+def render_caption(page: pymupdf.Page, item: PageItem, turn: int, margin: float) -> pymupdf.Pixmap:
+    """Render the caption of an item from the page on which it is printed, with a margin in points."""
+    rect = pymupdf.Rect(item.caption_bbox) + (-margin, -margin, margin, margin)
+    return _render(page, rect & page.rect, turn)[0]
 
 
 def _parse_requests(answer: dict, view: PageView) -> dict:
@@ -414,15 +432,17 @@ def _parse_requests(answer: dict, view: PageView) -> dict:
     }
 
 
-def parse_page_response(raw_text: str, view: PageView) -> PageAnswer | None:
+def parse_page_response(raw_text: str, views: dict[int, PageView], page_num: int) -> PageAnswer | None:
     """Convert the model's answer for the first stage to figures, tables and requests.
 
     Parameters
     ----------
     raw_text : str
         Answer that follows ``LOCATE_SCHEMA``.
-    view : PageView
-        View returned by ``render_page`` for the image that the model saw.
+    views : dict of int to PageView
+        View returned by ``render_page`` for each page image that the model saw, by page number.
+    page_num : int
+        Number of the page that the answer is about.
 
     Returns
     -------
@@ -431,7 +451,14 @@ def parse_page_response(raw_text: str, view: PageView) -> PageAnswer | None:
     """
     try:
         answer = json.loads(raw_text)
+        view = views[page_num]
         boxes = [view.to_page(item["box"]) for item in answer["items"]]
+        # We can convert a caption box only for a page whose image the model saw.
+        caption_boxes = [
+            views[item["caption_page"]].to_page(item["caption_box"])
+            if item["caption_page"] in views else None
+            for item in answer["items"]
+        ]
         if None in boxes:
             logger.warning("Left out %d items without a usable box", boxes.count(None))
         items = [
@@ -439,11 +466,12 @@ def parse_page_response(raw_text: str, view: PageView) -> PageAnswer | None:
                 kind=item["kind"],
                 bbox=box,
                 caption=" ".join(item["caption"].split()),
-                caption_bbox=view.to_page(item["caption_box"]),
+                caption_bbox=caption_box,
                 number=item["number"].strip(),
                 continued=item["continued"] and item["kind"] == "table",
+                caption_page=item["caption_page"] if caption_box is not None else None,
             )
-            for item, box in zip(answer["items"], boxes)
+            for item, box, caption_box in zip(answer["items"], boxes, caption_boxes)
             if box is not None
         ]
         return PageAnswer(
