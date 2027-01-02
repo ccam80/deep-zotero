@@ -20,7 +20,6 @@ from .page_vision import (
     LOCATE_SCHEMA,
     PAGE_SYSTEM,
     READ_SCHEMA,
-    SETTLE_CELLS_SCHEMA,
     Answer,
     PageAnswer,
     PageItem,
@@ -157,11 +156,6 @@ class _Job:
     thread: list[Answer] = field(default_factory=list)  # Answers that asked to see more, in order
 
     @property
-    def settles_items(self) -> bool:
-        """Return True if the request settles the items that only one of two located answers has."""
-        return self.table is None and self.rivals is not None and self.rivals[0].turn == self.rivals[1].turn
-
-    @property
     def settles_cells(self) -> bool:
         """Return True if the request settles the cells on which two copies with one grid differ."""
         return (
@@ -175,23 +169,19 @@ class _Job:
         """Return the schema of the answer to the request."""
         if self.table is None:
             return LOCATE_SCHEMA
-        return SETTLE_CELLS_SCHEMA if self.settles_cells else READ_SCHEMA
+        return self.rivals[0].settling_schema(self.rivals[1]) if self.settles_cells else READ_SCHEMA
 
     def parse(self, text: str, view: PageView) -> Answer | None:
         """Convert the model's answer to the request, or return None if you cannot use it.
 
-        For a request that settles two answers, return the answer that keeps what the two
-        agree on.
+        For a request that settles the cells of two copies of a table, return the table that
+        keeps what the two copies agree on.
         """
         if self.settles_cells:
             return parse_cells_response(text, view, *self.rivals)
         if self.table is not None:
             return parse_table_response(text, view)
-        answer = parse_page_response(text, view)
-        if answer is not None and self.settles_items:
-            first, second = self.rivals
-            return first.settle(second, answer)
-        return answer
+        return parse_page_response(text, view)
 
 
 # Generator that yields the next requests for a page or a table, as jobs with roles, and to
@@ -236,54 +226,34 @@ def _settling_text(job: _Job, view: PageView) -> str:
         View of the page image in the request.
     """
     first, second = job.rivals
-    if job.settles_items:
-        def describe(items: list[PageItem]) -> str:
-            return "\n".join(
-                _quote({
-                    "kind": item.kind, "box": view.to_pixels(item.bbox), "caption": item.caption,
-                    "number": item.number, "continued": item.continued,
-                })
-                for item in items
-            ) or "None."
-
-        agreed, only_first, only_second = first.split(second)
-        return (
-            "Two answers to this request differ.\n\n"
-            f"Both answers have these items, which are kept as they are:\n{describe(agreed)}\n\n"
-            f"Only answer A has these items:\n{describe(only_first)}\n\n"
-            f"Only answer B has these items:\n{describe(only_second)}\n\n"
-            "Look again at the areas of the page image that those items cover. Return in items "
-            "the figures and tables that are printed there, and none of the items that are kept. "
-            f"Give turn as {first.turn}."
-        )
     if job.settles_cells:
-        cells = [
+        fields = first.disputed_fields(second)
+        points = [
             f"{n}. Row {r + 1}, column {c + 1}. A: {_quote(first.rows[r][c])} B: {_quote(second.rows[r][c])}"
             for n, (r, c) in enumerate(first.disputed_cells(second), 1)
         ]
-        notes = (
-            'The notes are kept, so give "" for notes.' if first.has_same_notes(second)
-            else f"The notes differ. A: {_quote(first.notes)} B: {_quote(second.notes)} "
-            "Give the notes as printed."
-        )
-        continued = (
-            f"Give continued as {_quote(first.continued)}." if first.continued == second.continued
-            else f"The answers differ on continued: A gives {_quote(first.continued)} and B gives "
-            f"{_quote(second.continued)}. Give the correct value."
-        )
+        returns = []
+        if "cells" in fields:
+            returns.append("in cells the text of each numbered cell, in the order of the list")
+        if "notes" in fields:
+            points.append(f"Notes. A: {_quote(first.notes)} B: {_quote(second.notes)}")
+            returns.append("in notes the footnotes as printed")
+        if "continued" in fields:
+            points.append(f"Continued. A: {_quote(first.continued)} B: {_quote(second.continued)}")
+            returns.append("in continued the correct value")
         return (
             "Two answers to this request have the same grid. Answer A has these rows:\n"
             f"{_quote(first.rows)}\n\n"
-            "The answers differ in the cells below, with rows and columns counted from 1. "
-            "Every other cell is kept as it is.\n" + ("\n".join(cells) or "None.") + "\n\n"
-            "Check each listed cell against the images. Return in cells the text of each listed "
-            f"cell, in the order of the list. {notes} {continued}"
+            "The answers differ on the points below, with rows and columns counted from 1. "
+            "Everything else is kept as it is.\n" + "\n".join(points) + "\n\n"
+            "Check each point against the images. Return " + ", ".join(returns) + "."
         )
     return (
         "Two answers to this request differ.\n\n"
         f"Answer A:\n{first.raw_text}\n\nAnswer B:\n{second.raw_text}\n\n"
-        "Settle the difference: check each point on which they differ against the "
-        "images, and give the correct answer."
+        "Either answer can be wrong, and both can be, also where they agree. Look at the "
+        f"{'page image' if job.table is None else 'images'} again and give the whole correct "
+        f"answer for this {'page' if job.table is None else 'table'}."
     )
 
 
@@ -680,10 +650,9 @@ class VisionAPI:
     def _settle(job: _Job) -> Generator[list[tuple[_Job, str]], dict[str, Answer], Answer | None]:
         """Yield the requests that settle one answer for a job, and return that answer.
 
-        Ask twice. If the two answers differ, show the model the points on which they differ,
-        and take the answer that keeps what the two agree on. Then give the model another
-        turn each time it asks to see other
-        pages or an enlarged area, up to ``_MAX_EXTRA_TURNS`` turns.
+        Ask twice. If the two answers differ, show them to the model and take its answer.
+        Then give the model another turn each time it asks to see other pages or an enlarged
+        area, up to ``_MAX_EXTRA_TURNS`` turns.
 
         Returns
         -------

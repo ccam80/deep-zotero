@@ -54,7 +54,7 @@ Stage 2: read.
 The request names one table of the page and shows it enlarged. If the table could be a later \
 part of a table on the previous page, the request shows that page too. Give:
 - rows: a copy of the table, cell for cell, read from the enlarged image.
-- notes: the notes printed under the table, or "".
+- notes: the footnotes printed under the table, or "".
 - continued: true if it is a later part of a table that began on an earlier page.
 
 Copy the table as a grid. Give one list for each printed row, from the top, with the heading \
@@ -65,14 +65,14 @@ first position and "" in the others. Write a cell that holds only mathematics in
 without $ signs. In a cell that mixes words and mathematics, keep the words as plain text and \
 write each piece of mathematics in LaTeX between $ signs. A cell that holds only a number \
 stays plain text, and a plus or minus sign does not make it mathematical. In the notes, write \
-mathematical content in LaTeX between $ signs. Leave out no text of the table: all of it goes in a cell or in the notes. Do \
-not add, move, merge, split or relabel anything.
+mathematical content in LaTeX between $ signs. Leave out no cell of the table. Do not add, \
+move, merge, split or relabel anything.
 
 Settling a difference.
 
-Each stage is done twice. What the two answers agree on is kept as it is. Where they differ, \
-a request shows you the points on which they differ. Look at the images again and give what \
-is printed for each of those points. Either answer can be wrong, and both can be.
+Each stage is done twice. Where the two answers differ, a request shows you both answers, or \
+the points on which they differ, and says what to return. Look at the images again and give \
+what is printed. Either answer can be wrong, and both can be.
 
 Asking for more.
 
@@ -122,13 +122,11 @@ READ_SCHEMA = _object({
     "continued": {"type": "boolean"},
     **_REQUEST_PROPERTIES,
 })
-# Answer that settles the cells on which two copies of a table with the same grid differ.
-SETTLE_CELLS_SCHEMA = _object({
+_SETTLE_CELLS_PROPERTIES = {
     "cells": {"type": "array", "items": {"type": "string"}},
     "notes": {"type": "string"},
     "continued": {"type": "boolean"},
-    **_REQUEST_PROPERTIES,
-})
+}
 
 
 @dataclass
@@ -242,47 +240,6 @@ class PageAnswer(Answer):
                 theirs.remove(match)
         return agreed, mine, theirs
 
-    def settle(self, other: PageAnswer, settled: PageAnswer) -> PageAnswer:
-        """Return the answer that keeps what two answers agree on and settles the rest.
-
-        Keep the items that both answers have. Add the items of the settled answer, each with
-        the caption, number and continued mark on which the two answers agree for it. Keep an
-        item that both answers have in one box if the settled answer has no item of its kind
-        there, with the caption and number of the second answer.
-
-        Parameters
-        ----------
-        other : PageAnswer
-            Second answer, with the same turn as this one.
-        settled : PageAnswer
-            Answer of the model for the items that only one answer has.
-
-        Returns
-        -------
-        PageAnswer
-            Settled answer, with the requests of ``settled``.
-        """
-        agreed, mine, theirs = self.split(other)
-        added = [
-            _keep_agreed_fields(item, mine, theirs) for item in settled.items
-            if not any(_is_same_box(item.bbox, kept.bbox) for kept in agreed)
-        ]
-        # We keep these items because both answers found them and differ only on their description.
-        for item in theirs:
-            is_in_both = any(
-                o.kind == item.kind and _is_same_box(o.bbox, item.bbox) for o in mine
-            )
-            is_settled = any(
-                new.kind == item.kind and abs(pymupdf.Rect(new.bbox) & pymupdf.Rect(item.bbox)) > 0
-                for new in added
-            )
-            if is_in_both and not is_settled:
-                added.append(item)
-        return PageAnswer(
-            raw_text=settled.raw_text, pages=settled.pages, zooms=settled.zooms,
-            items=agreed + added, turn=self.turn,
-        )
-
 
 @dataclass
 class TableAnswer(Answer):
@@ -321,6 +278,29 @@ class TableAnswer(Answer):
             if _squeeze(a) != _squeeze(b)
         ]
 
+    def disputed_fields(self, other: TableAnswer) -> list[str]:
+        """Return the fields of the settling answer for two copies of a table with the same grid.
+
+        Returns
+        -------
+        list of str
+            "cells", "notes" and "continued", each only if the two copies differ on it.
+        """
+        return [
+            name for name, differs in (
+                ("cells", bool(self.disputed_cells(other))),
+                ("notes", not self.has_same_notes(other)),
+                ("continued", self.continued != other.continued),
+            ) if differs
+        ]
+
+    def settling_schema(self, other: TableAnswer) -> dict:
+        """Return the schema of the answer that settles two copies of a table with the same grid."""
+        return _object({
+            **{name: _SETTLE_CELLS_PROPERTIES[name] for name in self.disputed_fields(other)},
+            **_REQUEST_PROPERTIES,
+        })
+
 
 def _squeeze(text: str) -> str:
     """Return text without its spaces."""
@@ -335,39 +315,6 @@ def _is_same_box(a: tuple[float, float, float, float], b: tuple[float, float, fl
         large - small <= _MAX_BOX_DIFFERENCE * large
         and abs(first & second) >= (1 - _MAX_BOX_DIFFERENCE) * small
     )
-
-
-def _keep_agreed_fields(item: PageItem, mine: list[PageItem], theirs: list[PageItem]) -> PageItem:
-    """Return a settled item with the fields on which two answers agree for it.
-
-    Parameters
-    ----------
-    item : PageItem
-        Item of the settled answer.
-    mine, theirs : list of PageItem
-        Items that only the first and only the second answer have.
-
-    Returns
-    -------
-    PageItem
-        The item, with the caption and its box, the number and the continued mark taken from
-        the two answers where both have an item of its kind in its box and give the same value.
-    """
-    def twin(items: list[PageItem]) -> PageItem | None:
-        return next(
-            (i for i in items if i.kind == item.kind and _is_same_box(i.bbox, item.bbox)), None,
-        )
-
-    first, second = twin(mine), twin(theirs)
-    if first is None or second is None:
-        return item
-    if _squeeze(first.caption) == _squeeze(second.caption):
-        item.caption, item.caption_bbox = first.caption, first.caption_bbox
-    if first.number == second.number:
-        item.number = first.number
-    if first.continued == second.continued:
-        item.continued = first.continued
-    return item
 
 
 def _is_same_item(a: PageItem, b: PageItem) -> bool:
@@ -550,7 +497,7 @@ def parse_cells_response(
     Parameters
     ----------
     raw_text : str
-        Answer that follows ``SETTLE_CELLS_SCHEMA``.
+        Answer that follows ``first.settling_schema(second)``.
     view : PageView
         View returned by ``render_page`` for the page image that the model saw.
     first, second : TableAnswer
@@ -563,22 +510,20 @@ def parse_cells_response(
     """
     try:
         answer = json.loads(raw_text)
+        fields = first.disputed_fields(second)
         disputed = first.disputed_cells(second)
-        if len(answer["cells"]) != len(disputed):
-            logger.warning(
-                "The model settled %d cells of %d", len(answer["cells"]), len(disputed),
-            )
+        cells = answer["cells"] if "cells" in fields else []
+        if len(cells) != len(disputed):
+            logger.warning("The model settled %d cells of %d", len(cells), len(disputed))
             return None
         rows = [list(row) for row in first.rows]
-        for (r, c), text in zip(disputed, answer["cells"]):
+        for (r, c), text in zip(disputed, cells):
             rows[r][c] = " ".join(text.split())
         return TableAnswer(
             raw_text=raw_text,
             rows=rows,
-            notes=first.notes if first.has_same_notes(second) else " ".join(answer["notes"].split()),
-            continued=(
-                first.continued if first.continued == second.continued else bool(answer["continued"])
-            ),
+            notes=" ".join(answer["notes"].split()) if "notes" in fields else first.notes,
+            continued=bool(answer["continued"]) if "continued" in fields else first.continued,
             **_parse_requests(answer, view),
         )
     except (KeyError, TypeError, ValueError, AttributeError) as exc:

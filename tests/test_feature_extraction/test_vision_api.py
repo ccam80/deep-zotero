@@ -285,44 +285,18 @@ class TestLocating:
         assert "Fig. 1. One" in _texts(second[0]) and "Fig. 1. Other" in _texts(second[0])
         assert [i.caption for i in read[0]] == ["Fig. 1. Settled"]
 
-    def test_items_of_both_answers_are_kept_and_the_others_are_settled(self, specs):
+    def test_settled_answer_replaces_both_answers(self, specs):
         both = _item(caption="Fig. 1. Both", box=(100, 200, 300, 400))
         one = _item("table", (100, 600, 300, 700), "Table 1. One")
         other = _item("table", (100, 600, 300, 800), "Table 1. Other")
-        lone = _item(caption="", box=(400, 100, 500, 200))
-        redrawn = _item("table", (100, 600, 300, 760), "Table 1. Settled")
-        answers = _by_role(a=_located(both, one, lone), b=_located(both, other), settle=_located(redrawn, both))
+        whole = _item(caption="Fig. 1. Whole", box=(100, 200, 300, 500))
+        answers = _by_role(a=_located(both, one), b=_located(both, other), settle=_located(whole))
 
-        read, [_first, second, *_reading] = _read(specs[:1], answers)
+        read, [_first, second] = _read(specs[:1], answers)
 
         text = _texts(second[0])
-        assert text.index("Fig. 1. Both") < text.index("Only answer A") < text.index("Table 1. One")
-        # Expect no lone item, because the settled answer leaves it out, and the item of both answers once.
-        assert [i.caption for i in read[0]] == ["Fig. 1. Both", "Table 1. Settled"]
-
-    def test_item_of_both_answers_is_kept_unless_the_settled_answer_has_one_in_its_place(self, specs):
-        left, right = (100, 200, 300, 400), (350, 200, 550, 400)
-        answers = _by_role(
-            a=_located(_item(caption="", box=left), _item(caption="", box=right)),
-            b=_located(_item(caption="Fig. 1. Left", box=left), _item(caption="Fig. 2. Right", box=right)),
-            settle=_located(_item(caption="Fig. 2. Redrawn", box=(350, 200, 550, 500))),
-        )
-
-        read, _ = _read(specs[:1], answers)
-
-        # Expect the left item with the caption of the second answer.
-        assert sorted(i.caption for i in read[0]) == ["Fig. 1. Left", "Fig. 2. Redrawn"]
-
-    def test_settled_item_keeps_the_caption_on_which_both_answers_agree(self, specs):
-        answers = _by_role(
-            a=_located({**_item(caption="Fig. 1. Same"), "number": "1"}),
-            b=_located({**_item(caption="Fig. 1. Same"), "number": "I"}),
-            settle=_located({**_item(caption=""), "number": "2"}),
-        )
-
-        read, _ = _read(specs[:1], answers)
-
-        assert [(i.caption, i.number) for i in read[0]] == [("Fig. 1. Same", "2")]
+        assert "Fig. 1. Both" in text and "Table 1. One" in text and "Table 1. Other" in text
+        assert [i.caption for i in read[0]] == ["Fig. 1. Whole"]
 
     def test_item_without_a_usable_box_is_left_out(self, specs):
         read, _ = _read(specs[:1], lambda request: _located(_item(box=()), _item()))
@@ -508,16 +482,18 @@ class TestReading:
         answers = _by_role(
             a=_located(self._table()), b=_located(self._table()),
             table_a=_cells(), table_b=_cells(other, notes="SD"),
-            table_settle=json.dumps({"cells": ["none", "-0.5"], "notes": "SD.", "continued": True, **_requests()}),
+            table_settle=json.dumps({"cells": ["none", "-0.5"], "notes": "SD.", **_requests()}),
         )
 
         read, [_located_round, _reading, settling] = _read(specs[:1], answers)
 
         text = _texts(settling[0])
         assert "Row 2, column 2" in text and "Row 3, column 2" in text and "Row 1" not in text
+        # Expect no continued mark in the answer, because the copies agree on it.
+        schema = settling[0]["params"]["output_config"]["format"]["schema"]
+        assert {"cells", "notes"} <= set(schema["properties"]) and "continued" not in schema["properties"]
         table = read[0][0]
         assert table.rows == [["Group", "Mean"], ["Totals", "none"], ["A", "-0.5"]]
-        # Expect the settled notes because the copies differ on them, and the continued mark of both copies.
         assert (table.notes, table.continued) == ("SD.", False)
 
     def test_second_copy_is_kept_if_the_model_settles_another_number_of_cells(self, specs):
@@ -525,7 +501,7 @@ class TestReading:
         answers = _by_role(
             a=_located(self._table()), b=_located(self._table()),
             table_a=_cells(), table_b=_cells(other),
-            table_settle=json.dumps({"cells": [], "notes": "", "continued": False, **_requests()}),
+            table_settle=json.dumps({"cells": [], **_requests()}),
         )
 
         read, _ = _read(specs[:1], answers)
