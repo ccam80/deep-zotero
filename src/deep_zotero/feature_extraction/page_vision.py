@@ -53,7 +53,8 @@ Give each box as [x1, y1, x2, y2] in pixels of the page image.
 
 A caption can be printed on a different page from its figure or table. If a caption does not \
 match its figure or table, or there is an asymmetry in how many captions and how many figures \
-and tables are on the page, ask for the neighbouring pages to verify any cross-page captions.
+and tables are on the page, ask for the neighbouring pages to verify any cross-page captions. \
+Return the matching caption for the item, even if it appears on a neighbouring page.
 
 Stage 2: read.
 
