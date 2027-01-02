@@ -65,7 +65,7 @@ first position and "" in the others. Write a cell that holds only mathematics in
 without $ signs. In a cell that mixes words and mathematics, keep the words as plain text and \
 write each piece of mathematics in LaTeX between $ signs. A cell that holds only a number \
 stays plain text, and a plus or minus sign does not make it mathematical. In the notes, write \
-mathematical content in LaTeX between $ signs. Leave out no cell of the table. Do not add, \
+mathematical content in LaTeX between $ signs. Leave out no text of the table. Do not add, \
 move, merge, split or relabel anything.
 
 Settling a difference.
